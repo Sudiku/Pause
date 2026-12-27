@@ -24,6 +24,7 @@ export function loadLocalState(): PauseState {
         startingSavings: typeof parsed.budget.startingSavings === 'number' && Number.isFinite(parsed.budget.startingSavings)
           ? Math.max(0, parsed.budget.startingSavings)
           : 0,
+        splitMonthlyIncome: typeof parsed.budget.splitMonthlyIncome === 'boolean' ? parsed.budget.splitMonthlyIncome : false,
         incomeSources: Array.isArray(parsed.budget.incomeSources) ? parsed.budget.incomeSources : [],
       },
       transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
@@ -55,15 +56,4 @@ export function saveLocalState(state: PauseState): void {
   }
 }
 
-export function exportTransactionsCSV(state: PauseState): string {
-  const header = ['Date', 'Type', 'Category', 'Description', 'Payment Method', `Amount (${state.currency})`];
-  const rows = state.transactions.map((tx) => [
-    tx.date,
-    tx.type,
-    tx.category,
-    `"${tx.description.replace(/"/g, '""')}"`,
-    tx.paymentMethod,
-    String(tx.amount),
-  ]);
-  return [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
-}
+export { exportTransactionsCSV } from '../../shared/csv.ts';

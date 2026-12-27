@@ -28,7 +28,14 @@ function finances(transactions: Transaction[], budget: Partial<BudgetPlan> = {})
   const empty = createEmptyState();
   return computeFinances({
     ...empty,
-    budget: { ...empty.budget, ...SPLIT, startingBalance: 1000, monthlyIncome: 10_000, ...budget },
+    budget: {
+      ...empty.budget,
+      ...SPLIT,
+      startingBalance: 1000,
+      monthlyIncome: 10_000,
+      splitMonthlyIncome: false,
+      ...budget,
+    },
     transactions,
   });
 }
@@ -36,21 +43,25 @@ function finances(transactions: Transaction[], budget: Partial<BudgetPlan> = {})
 beforeEach(() => mock.timers.enable({ apis: ['Date'], now: new Date(2026, 2, 15) }));
 afterEach(() => mock.timers.reset());
 
-describe('balances', () => {
-  test('add salary for every month it was received', () => {
+describe('balances and split allocation', () => {
+  test('splits logged salary across accounts and respects starting balance', () => {
     const f = finances(
-      ['2026-01', '2026-02', '2026-03'].flatMap((m) => [salary(`${m}-01`, 10_000), tx(`${m}-10`, 4000)]),
+      ['2026-01', '2026-02', '2026-03'].flatMap((m) => [salary(`${m}-01`, 10_000), tx(`${m}-10`, 4000)])
     );
     assert.equal(f.personalBalance, 1000 + 3 * (5000 - 4000));
     assert.equal(f.savingsBalance, 9000);
     assert.equal(f.emergencyBalance, 6000);
   });
 
-  test('do not include income that is only expected', () => {
-    assert.equal(finances([]).personalBalance, 1000);
+  test('splits planned monthly income only when splitMonthlyIncome is enabled', () => {
+    const noSplit = finances([]);
+    assert.deepEqual([noSplit.personalBalance, noSplit.savingsBalance, noSplit.emergencyBalance], [1000, 0, 0]);
+
+    const withSplit = finances([], { splitMonthlyIncome: true });
+    assert.deepEqual([withSplit.personalBalance, withSplit.savingsBalance, withSplit.emergencyBalance], [6000, 3000, 2000]);
   });
 
-  test('take each expense from its chosen account', () => {
+  test('debits expenses from their selected account', () => {
     const f = finances([
       salary('2026-03-01', 10_000),
       tx('2026-03-02', 100),
@@ -59,23 +70,24 @@ describe('balances', () => {
     ]);
     assert.deepEqual([f.personalBalance, f.savingsBalance, f.emergencyBalance], [5900, 2800, 1700]);
   });
+
+  test('computes auto daily allowance as personal / 4 / 7 and supports custom limits', () => {
+    const f = finances([], { startingBalance: 4000, monthlyIncome: 0 });
+    assert.equal(f.autoWeeklyAllowance, 1000);
+    assert.equal(f.autoDailyAllowance, 143);
+
+    const customDaily = finances([], {
+      startingBalance: 4000,
+      monthlyIncome: 0,
+      allowanceMode: 'daily',
+      customAllowanceAmount: 250,
+    });
+    assert.equal(customDaily.dailyAllowance, 250);
+    assert.equal(customDaily.weeklyAllowance, 1750);
+  });
 });
 
-describe('monthly budget', () => {
-  test('uses planned income before salary arrives, without counting it twice after', () => {
-    assert.equal(finances([]).monthlyIncome, 10_000);
-    assert.equal(finances([salary('2026-03-01', 10_000)]).monthlyIncome, 10_000);
-    assert.equal(finances([salary('2026-03-01', 4000)]).monthlyIncome, 10_000);
-    assert.equal(finances([salary('2026-03-01', 12_000)]).monthlyIncome, 12_000);
-  });
-
-  test('adds other income on top of planned income', () => {
-    const other = tx('2026-03-05', 2000, { type: 'income', category: 'Freelance Income' as Transaction['category'] });
-    assert.equal(finances([other]).monthlyIncome, 12_000);
-  });
-});
-
-test('computeGoalSchedule works out weekly savings', () => {
+test('computeGoalSchedule works out weekly savings independently of savings balance', () => {
   const goal: SavingsGoal = {
     id: 'g',
     name: 'x',

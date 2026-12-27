@@ -274,6 +274,9 @@ export function SavingsGoalsView({
                     placeholder="0"
                     className="w-full min-h-[42px] px-3.5 rounded-xl bg-canvas border border-line text-sm tabular-nums"
                   />
+                  <p className="mt-1 text-[11px] text-ink-muted">
+                    Tracked separately — does not change your Savings balance.
+                  </p>
                 </div>
               </div>
 

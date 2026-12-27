@@ -17,13 +17,18 @@ import {
   AlertCircle,
   Moon,
   Sun,
+  Landmark,
+  ScanLine,
 } from 'lucide-react';
 import { auth } from './firebase.ts';
 import type {
   AIInsight,
   BeforeYouBuyResult,
   BudgetPlan,
+  CoachAction,
+  CoachChatThread,
   CurrencyCode,
+  DebitAccount,
   PauseState,
   SavingsGoal,
   SectionId,
@@ -47,6 +52,7 @@ import {
   deleteWaitingCloud,
   loadOrCreateUserWorkspace,
   saveWorkspaceMeta,
+  upsertCoachChatCloud,
   upsertGoalCloud,
   upsertSubscriptionCloud,
   upsertTransactionCloud,
@@ -60,10 +66,13 @@ import { AICoachView } from './components/AICoachView.tsx';
 import { BeforeYouBuyView } from './components/BeforeYouBuyView.tsx';
 import { SubscriptionsView } from './components/SubscriptionsView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
+import { BankView, appendDismissedBankIds } from './components/BankView.tsx';
+import { ReceiptScannerModal } from './components/ReceiptScannerModal.tsx';
 
 const NAV_ITEMS: { id: SectionId; label: string; shortLabel: string; icon: typeof LayoutDashboard }[] = [
   { id: 'dashboard', label: 'Dashboard', shortLabel: 'Home', icon: LayoutDashboard },
   { id: 'transactions', label: 'Transactions', shortLabel: 'Ledger', icon: ArrowLeftRight },
+  { id: 'bank', label: 'Bank account', shortLabel: 'Bank', icon: Landmark },
   { id: 'budget', label: 'Budget Planner', shortLabel: 'Budget', icon: PieChart },
   { id: 'goals', label: 'Savings Goals', shortLabel: 'Goals', icon: Target },
   { id: 'coach', label: 'AI Financial Coach', shortLabel: 'Coach', icon: Sparkles },
@@ -81,8 +90,10 @@ export default function App() {
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [showAddTxModal, setShowAddTxModal] = useState(false);
+  const [showScanReceiptModal, setShowScanReceiptModal] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [coachPrefill, setCoachPrefill] = useState<string | null>(null);
+  const [coachInitialChatId, setCoachInitialChatId] = useState<string | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
       return localStorage.getItem('pause-theme') === 'dark' ? 'dark' : 'light';
@@ -201,11 +212,19 @@ export default function App() {
   const snapshot = useMemo(() => buildFinancialSnapshot(state), [state]);
 
   // Handlers
-  function handleQuickSetup(startingBalance: number, startingSavings: number, monthlyIncome: number) {
+  function handleQuickSetup(options: {
+    startingBalance: number;
+    startingSavings: number;
+    monthlyIncome: number;
+    splitMonthlyIncome: boolean;
+    savingsPct?: number;
+    personalPct?: number;
+    emergencyPct?: number;
+  }) {
     const uid = user?.uid;
-    const cleanBalance = Math.max(0, Number.isFinite(startingBalance) ? startingBalance : 0);
-    const cleanSavings = Math.max(0, Number.isFinite(startingSavings) ? startingSavings : 0);
-    const cleanIncome = Math.max(0, Number.isFinite(monthlyIncome) ? monthlyIncome : 0);
+    const cleanBalance = Math.max(0, Number.isFinite(options.startingBalance) ? options.startingBalance : 0);
+    const cleanSavings = Math.max(0, Number.isFinite(options.startingSavings) ? options.startingSavings : 0);
+    const cleanIncome = Math.max(0, Number.isFinite(options.monthlyIncome) ? options.monthlyIncome : 0);
 
     const next: PauseState = {
       ...state,
@@ -214,6 +233,18 @@ export default function App() {
         startingBalance: cleanBalance,
         startingSavings: cleanSavings,
         monthlyIncome: cleanIncome,
+        splitMonthlyIncome: Boolean(options.splitMonthlyIncome),
+        ...(options.splitMonthlyIncome &&
+        typeof options.savingsPct === 'number' &&
+        typeof options.personalPct === 'number' &&
+        typeof options.emergencyPct === 'number'
+          ? {
+              savingsPct: Math.min(100, Math.max(0, Math.round(options.savingsPct))),
+              essentialsPct: 0,
+              personalPct: Math.min(100, Math.max(0, Math.round(options.personalPct))),
+              emergencyPct: Math.min(100, Math.max(0, Math.round(options.emergencyPct))),
+            }
+          : {}),
         incomeSources:
           cleanIncome > 0
             ? [{ id: 'inc-main', name: 'Monthly income', amount: cleanIncome, frequency: 'monthly' }]
@@ -223,7 +254,11 @@ export default function App() {
     };
 
     setState(next);
-    showToast('Numbers saved. Add your income and expenses anytime.');
+    showToast(
+      options.splitMonthlyIncome
+        ? 'Numbers & allocation split saved to Budget Planner.'
+        : 'Numbers saved. Monthly income added without splitting yet.'
+    );
 
     if (uid && hydratedUidRef.current === uid) {
       if (metaTimerRef.current) window.clearTimeout(metaTimerRef.current);
@@ -254,10 +289,35 @@ export default function App() {
       transactions: prev.transactions.filter((t) => t.id !== id),
     }));
     showToast('Transaction removed.');
+    if (id.startsWith('bank-') && user?.uid) {
+      appendDismissedBankIds(user.uid, [id]);
+    }
     if (user?.uid && hydratedUidRef.current === user.uid) {
       void deleteTransactionCloud(user.uid, id).catch(() => {
         showToast('Could not remove transaction from your account.');
       });
+    }
+  }
+
+  function handleImportBankTransactions(transactions: Transaction[]) {
+    if (transactions.length === 0) return;
+    const ids = new Set(transactions.map((tx) => tx.id));
+    updateState((prev) => ({
+      ...prev,
+      transactions: [...transactions, ...prev.transactions.filter((tx) => !ids.has(tx.id))],
+    }));
+    showToast(
+      `Added ${transactions.length} ${transactions.length === 1 ? 'payment' : 'payments'} from your bank.`
+    );
+    if (user?.uid && hydratedUidRef.current === user.uid) {
+      const uid = user.uid;
+      void Promise.allSettled(transactions.map((tx) => upsertTransactionCloud(uid, tx, false))).then(
+        (results) => {
+          if (results.some((r) => r.status === 'rejected')) {
+            showToast('Could not save every bank payment to your account.');
+          }
+        }
+      );
     }
   }
 
@@ -430,13 +490,16 @@ export default function App() {
     }
   }
 
-  function handleSweepUnused() {
-    const sweep = Math.max(0, Math.round(finances.remainingDailyAllowance));
+  function handleSweepUnused(customAmount?: number) {
+    const maxSweep = Math.max(0, Math.round(finances.personalBalance));
+    const defaultSweep = Math.max(0, Math.round(finances.remainingDailyAllowance));
+    const rawTarget =
+      customAmount !== undefined && Number.isFinite(customAmount)
+        ? Math.round(customAmount)
+        : defaultSweep;
+    const sweep = Math.min(maxSweep, Math.max(0, rawTarget));
     if (sweep <= 0) return;
-    const updatedFirstGoal =
-      state.goals.length > 0
-        ? { ...state.goals[0], currentAmount: state.goals[0].currentAmount + sweep }
-        : null;
+
     updateState(
       (prev) => ({
         ...prev,
@@ -445,56 +508,66 @@ export default function App() {
           ...prev.gamification,
           skippedSavingsTotal: prev.gamification.skippedSavingsTotal + sweep,
         },
-        goals:
-          prev.goals.length > 0 && updatedFirstGoal
-            ? prev.goals.map((g, i) => (i === 0 ? updatedFirstGoal : g))
-            : prev.goals,
       }),
       true
     );
     const history = readSweepHistory(user?.uid);
     writeSweepHistory(user?.uid, [
       ...history,
-      { amount: sweep, goalId: updatedFirstGoal?.id ?? null },
+      { amount: sweep, goalId: null },
     ]);
-    if (updatedFirstGoal && user?.uid && hydratedUidRef.current === user.uid) {
-      void upsertGoalCloud(user.uid, updatedFirstGoal, true).catch(() => {});
-    }
-    showToast(`Swept ${formatMoney(sweep, state.currency)} unused allowance into savings!`);
+    showToast(`Swept ${formatMoney(sweep, state.currency)} from Personal spending to Savings.`);
   }
 
-  function handleRevertSweep() {
-    const currentSwept = Math.max(0, state.budget.sweptToSavings);
+  function handleRevertSweep(customAmount?: number) {
+    const currentSwept = Math.max(0, Math.round(state.budget.sweptToSavings));
     if (currentSwept <= 0) {
       writeSweepHistory(user?.uid, []);
       return;
     }
 
-    const history = readSweepHistory(user?.uid);
-    const lastEntry = history.length > 0 ? history[history.length - 1] : null;
-    const revertAmount = lastEntry
-      ? Math.min(currentSwept, Math.max(0, Math.round(lastEntry.amount)))
-      : currentSwept;
-
+    const rawRevert =
+      customAmount !== undefined && Number.isFinite(customAmount)
+        ? Math.round(customAmount)
+        : currentSwept;
+    const revertAmount = Math.min(currentSwept, Math.max(0, rawRevert));
     if (revertAmount <= 0) return;
 
-    const targetGoal = lastEntry
-      ? lastEntry.goalId
-        ? state.goals.find((g) => g.id === lastEntry.goalId) ?? null
-        : null
-      : state.goals.length > 0
-        ? state.goals[0]
-        : null;
+    // Walk sweep history LIFO so partial or full reverts remain accurate
+    // and only reverse goal additions that actually came from older sweeps.
+    const history = readSweepHistory(user?.uid);
+    const nextHistory = [...history];
+    const goalDeductions = new Map<string, number>();
+    let remainingToMatch = revertAmount;
 
-    const updatedGoal = targetGoal
-      ? { ...targetGoal, currentAmount: Math.max(0, targetGoal.currentAmount - revertAmount) }
-      : null;
+    while (remainingToMatch > 0 && nextHistory.length > 0) {
+      const last = nextHistory[nextHistory.length - 1];
+      const take = Math.min(remainingToMatch, Math.round(last.amount));
+      if (last.goalId) {
+        goalDeductions.set(last.goalId, (goalDeductions.get(last.goalId) ?? 0) + take);
+      }
+      remainingToMatch -= take;
+      if (take >= last.amount) {
+        nextHistory.pop();
+      } else {
+        nextHistory[nextHistory.length - 1] = {
+          ...last,
+          amount: Math.max(0, last.amount - take),
+        };
+      }
+    }
 
-    const remainingAfter = Math.max(0, currentSwept - revertAmount);
-    writeSweepHistory(
-      user?.uid,
-      lastEntry && remainingAfter > 0 ? history.slice(0, -1) : []
-    );
+    const remainingSweptAfter = Math.max(0, currentSwept - revertAmount);
+    writeSweepHistory(user?.uid, remainingSweptAfter > 0 ? nextHistory : []);
+
+    const updatedGoalsForCloud: SavingsGoal[] = [];
+    const nextGoals = state.goals.map((g) => {
+      const deduct = goalDeductions.get(g.id) ?? 0;
+      if (deduct <= 0) return g;
+      const updated = { ...g, currentAmount: Math.max(0, g.currentAmount - deduct) };
+      updatedGoalsForCloud.push(updated);
+      return updated;
+    });
 
     updateState(
       (prev) => ({
@@ -507,19 +580,23 @@ export default function App() {
           ...prev.gamification,
           skippedSavingsTotal: Math.max(0, prev.gamification.skippedSavingsTotal - revertAmount),
         },
-        goals:
-          updatedGoal
-            ? prev.goals.map((g) => (g.id === updatedGoal.id ? updatedGoal : g))
-            : prev.goals,
+        goals: nextGoals.length > 0 && updatedGoalsForCloud.length > 0 ? nextGoals : prev.goals,
       }),
       true
     );
 
-    if (updatedGoal && user?.uid && hydratedUidRef.current === user.uid) {
-      void upsertGoalCloud(user.uid, updatedGoal, true).catch(() => {});
+    if (user?.uid && hydratedUidRef.current === user.uid) {
+      updatedGoalsForCloud.forEach((g) => {
+        void upsertGoalCloud(user.uid, g, true).catch(() => {});
+      });
     }
 
-    showToast(`Reverted ${formatMoney(revertAmount, state.currency)} back to available balance.`);
+    const isAll = revertAmount >= currentSwept;
+    showToast(
+      isAll
+        ? `Reverted all ${formatMoney(revertAmount, state.currency)} back to Personal spending.`
+        : `Reverted ${formatMoney(revertAmount, state.currency)} back to Personal spending.`
+    );
   }
 
   function handleToggleChallenge(id: string) {
@@ -555,6 +632,342 @@ export default function App() {
 
   function handleSaveInsights(savedInsights: AIInsight[]) {
     updateState((prev) => ({ ...prev, savedInsights }));
+  }
+
+  function handleExecuteCoachAction(action: CoachAction): CoachAction | null {
+    if (action.kind === 'add_transaction') {
+      const txId =
+        action.txId && action.txId.length > 0
+          ? action.txId
+          : `tx-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const tx: Transaction = {
+        id: txId,
+        type: action.txType,
+        category: action.category,
+        amount: action.amount,
+        description: action.description,
+        date: getTodayISO(),
+        paymentMethod: action.paymentMethod,
+        ...(action.txType === 'expense'
+          ? { debitAccount: action.debitAccount ?? 'personal' }
+          : {
+              ...(action.skipAllocation ? { skipAllocation: true } : {}),
+              ...(action.skipAllocation && action.targetAccount
+                ? { targetAccount: action.targetAccount }
+                : {}),
+            }),
+        createdAt: Date.now(),
+      };
+      const exists = state.transactions.some((t) => t.id === txId);
+      handleSaveTransaction(tx, exists);
+      return {
+        ...action,
+        txId,
+        status: 'applied',
+      };
+    }
+
+    if (action.kind === 'update_transaction') {
+      const existing = state.transactions.find((t) => t.id === action.txId);
+      if (!existing) {
+        showToast('Could not find that transaction to update.');
+        return null;
+      }
+      const previousSnapshot = action.previousSnapshot ?? {
+        amount: existing.amount,
+        description: existing.description,
+        category: existing.category,
+        paymentMethod: existing.paymentMethod,
+        ...(existing.debitAccount ? { debitAccount: existing.debitAccount } : {}),
+        ...(typeof existing.skipAllocation === 'boolean' ? { skipAllocation: existing.skipAllocation } : {}),
+        ...(existing.targetAccount ? { targetAccount: existing.targetAccount } : {}),
+      };
+      const updatedTx: Transaction = {
+        ...existing,
+        ...(action.amount !== undefined ? { amount: action.amount } : {}),
+        ...(action.description !== undefined ? { description: action.description } : {}),
+        ...(action.category !== undefined ? { category: action.category } : {}),
+        ...(action.paymentMethod !== undefined ? { paymentMethod: action.paymentMethod } : {}),
+        ...(existing.type === 'expense' && action.debitAccount
+          ? { debitAccount: action.debitAccount }
+          : {}),
+        ...(existing.type === 'income' && action.skipAllocation !== undefined
+          ? { skipAllocation: action.skipAllocation }
+          : {}),
+        ...(existing.type === 'income' && action.targetAccount
+          ? { targetAccount: action.targetAccount }
+          : {}),
+      };
+      handleSaveTransaction(updatedTx, true);
+      return {
+        ...action,
+        previousSnapshot,
+        status: 'applied',
+      };
+    }
+
+    if (action.kind === 'delete_transaction') {
+      const existing = state.transactions.find((t) => t.id === action.txId);
+      if (!existing) {
+        showToast('Transaction was already removed.');
+        return null;
+      }
+      handleDeleteTransaction(existing.id);
+      return { ...action, status: 'applied' };
+    }
+
+    if (action.kind === 'add_waiting') {
+      const newItem: WaitingItem = {
+        id: `wait-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        item: action.item,
+        price: action.price,
+        essential: action.essential,
+        verdict: action.verdict,
+        reason: action.reason,
+        createdAt: Date.now(),
+        unlockAt: Date.now() + 24 * 60 * 60 * 1000,
+      };
+      updateState((prev) => ({ ...prev, waiting: [newItem, ...prev.waiting] }));
+      showToast(`Added “${action.item}” to your 24-hour cooling-off list.`);
+      if (user?.uid && hydratedUidRef.current === user.uid) {
+        void addWaitingCloud(user.uid, newItem).catch(() => {});
+      }
+      return { ...action, status: 'applied' };
+    }
+
+    if (action.kind === 'update_budget_split') {
+      handleBudgetChange({
+        ...state.budget,
+        splitMonthlyIncome: true,
+        savingsPct: action.savingsPct,
+        essentialsPct: 0,
+        personalPct: action.personalPct,
+        emergencyPct: action.emergencyPct,
+      });
+      showToast(
+        `Updated split to ${action.savingsPct}% Savings / ${action.personalPct}% Personal / ${action.emergencyPct}% Emergency.`
+      );
+      return { ...action, status: 'applied' };
+    }
+
+    if (action.kind === 'contribute_goal') {
+      const target = state.goals.find(
+        (g) => g.name.toLowerCase() === action.goalName.toLowerCase()
+      );
+      if (!target) {
+        showToast(`Goal “${action.goalName}” was not found.`);
+        return null;
+      }
+      const updatedGoal: SavingsGoal = {
+        ...target,
+        currentAmount: target.currentAmount + action.amount,
+      };
+      handleSaveGoal(updatedGoal, true);
+      showToast(`Added ${formatMoney(action.amount, state.currency)} to “${target.name}”!`);
+      return { ...action, status: 'applied' };
+    }
+
+    if (action.kind === 'import_transactions') {
+      if (!action.items || action.items.length === 0) {
+        showToast('No transactions selected to import.');
+        return null;
+      }
+      const now = Date.now();
+      const baseRand = Math.random().toString(36).slice(2, 5);
+      const newTxs: Transaction[] = action.items.slice(0, 60).map((item, idx) => {
+        const clampedAmount = Math.max(0.01, Math.min(100_000_000, Math.round(item.amount * 100) / 100));
+        return {
+          id: `tx-${now.toString(36)}-${baseRand}-${idx}`,
+          date: item.date,
+          type: item.type,
+          category: item.category,
+          amount: clampedAmount,
+          description: item.description.slice(0, 120),
+          paymentMethod: item.paymentMethod,
+          ...(item.type === 'expense'
+            ? { debitAccount: item.debitAccount ?? 'personal' }
+            : {
+                ...(typeof item.skipAllocation === 'boolean'
+                  ? { skipAllocation: item.skipAllocation }
+                  : {}),
+                ...(item.targetAccount ? { targetAccount: item.targetAccount } : {}),
+              }),
+          createdAt: now + (action.items.length - idx),
+        };
+      });
+      const importedTxIds = newTxs.map((t) => t.id);
+      updateState((prev) => ({
+        ...prev,
+        transactions: [...newTxs, ...prev.transactions],
+      }));
+      showToast(
+        `Imported ${newTxs.length} ${newTxs.length === 1 ? 'transaction' : 'transactions'} to Ledger.`
+      );
+      if (user?.uid && hydratedUidRef.current === user.uid) {
+        const uid = user.uid;
+        void Promise.allSettled(
+          newTxs.map((tx) => upsertTransactionCloud(uid, tx, false))
+        ).then((results) => {
+          if (results.some((r) => r.status === 'rejected')) {
+            showToast('Some imported transactions could not sync to your account.');
+          }
+        });
+      }
+      return { ...action, importedTxIds, status: 'applied' };
+    }
+
+    return null;
+  }
+
+  function handleUndoCoachAction(action: CoachAction): boolean {
+    if (action.kind === 'add_transaction' && action.txId) {
+      handleDeleteTransaction(action.txId);
+      showToast(`Undid “${action.description}”.`);
+      return true;
+    }
+
+    if (action.kind === 'update_transaction' && action.previousSnapshot) {
+      const existing = state.transactions.find((t) => t.id === action.txId);
+      if (!existing) {
+        showToast('Original transaction is no longer available.');
+        return false;
+      }
+      const restored: Transaction = {
+        ...existing,
+        amount: action.previousSnapshot.amount,
+        description: action.previousSnapshot.description,
+        category: action.previousSnapshot.category,
+        paymentMethod: action.previousSnapshot.paymentMethod,
+        ...(existing.type === 'expense'
+          ? { debitAccount: action.previousSnapshot.debitAccount ?? 'personal' }
+          : {
+              ...(typeof action.previousSnapshot.skipAllocation === 'boolean'
+                ? { skipAllocation: action.previousSnapshot.skipAllocation }
+                : {}),
+              ...(action.previousSnapshot.targetAccount
+                ? { targetAccount: action.previousSnapshot.targetAccount }
+                : {}),
+            }),
+      };
+      handleSaveTransaction(restored, true);
+      showToast('Reverted transaction update.');
+      return true;
+    }
+
+    if (action.kind === 'import_transactions' && action.importedTxIds?.length) {
+      const idSet = new Set(action.importedTxIds);
+      const count = action.importedTxIds.length;
+      updateState((prev) => ({
+        ...prev,
+        transactions: prev.transactions.filter((t) => !idSet.has(t.id)),
+      }));
+      showToast(`Undid import of ${count} ${count === 1 ? 'transaction' : 'transactions'}.`);
+      if (user?.uid && hydratedUidRef.current === user.uid) {
+        const uid = user.uid;
+        void Promise.allSettled(
+          action.importedTxIds.map((id) => deleteTransactionCloud(uid, id))
+        );
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  function handleSwitchCoachTxAccount(
+    action: CoachAction,
+    nextAccount: DebitAccount
+  ): CoachAction | null {
+    if (action.kind !== 'add_transaction' || action.txType !== 'expense') return null;
+    const acctLabel =
+      nextAccount === 'savings'
+        ? 'Savings'
+        : nextAccount === 'emergency'
+          ? 'Emergency funds'
+          : 'Personal spending';
+
+    if (action.txId) {
+      const existing = state.transactions.find((t) => t.id === action.txId);
+      if (existing) {
+        const updatedTx: Transaction = { ...existing, debitAccount: nextAccount };
+        handleSaveTransaction(updatedTx, true);
+        showToast(`Debited “${existing.description}” from ${acctLabel}.`);
+        return {
+          ...action,
+          debitAccount: nextAccount,
+          accountSpecified: true,
+          label: `Logged ${formatMoney(existing.amount, state.currency)} expense · ${existing.description} (from ${acctLabel})`,
+          status: 'applied',
+        };
+      }
+    }
+
+    return handleExecuteCoachAction({
+      ...action,
+      debitAccount: nextAccount,
+      accountSpecified: true,
+      label: `Logged ${formatMoney(action.amount, state.currency)} expense · ${action.description} (from ${acctLabel})`,
+    });
+  }
+
+  function handleSwitchCoachIncomeMode(
+    action: CoachAction,
+    mode: 'split' | DebitAccount
+  ): CoachAction | null {
+    if (action.kind !== 'add_transaction' || action.txType !== 'income') return null;
+    const isSplit = mode === 'split';
+    const acctLabel =
+      mode === 'savings'
+        ? 'Savings'
+        : mode === 'emergency'
+          ? 'Emergency funds'
+          : 'Personal spending';
+    const modeLabel = isSplit ? 'Auto-split' : `100% to ${acctLabel}`;
+
+    if (action.txId) {
+      const existing = state.transactions.find((t) => t.id === action.txId);
+      if (existing) {
+        const updatedTx: Transaction = {
+          ...existing,
+          skipAllocation: !isSplit,
+          ...(isSplit ? { targetAccount: undefined } : { targetAccount: mode }),
+        };
+        handleSaveTransaction(updatedTx, true);
+        showToast(
+          isSplit
+            ? `“${existing.description}” set to Auto-split.`
+            : `Allocated 100% of “${existing.description}” to ${acctLabel}.`
+        );
+        return {
+          ...action,
+          skipAllocation: !isSplit,
+          accountSpecified: true,
+          ...(isSplit ? { targetAccount: undefined } : { targetAccount: mode }),
+          label: `Logged ${formatMoney(existing.amount, state.currency)} income · ${existing.description} (${modeLabel})`,
+          status: 'applied',
+        };
+      }
+    }
+
+    return handleExecuteCoachAction({
+      ...action,
+      skipAllocation: !isSplit,
+      accountSpecified: true,
+      ...(isSplit ? { targetAccount: undefined } : { targetAccount: mode }),
+      label: `Logged ${formatMoney(action.amount, state.currency)} income · ${action.description} (${modeLabel})`,
+    });
+  }
+
+  async function handleOpenCoachWithThread(thread: CoachChatThread) {
+    if (user?.uid && hydratedUidRef.current === user.uid) {
+      try {
+        await upsertCoachChatCloud(user.uid, thread, true);
+      } catch {
+        // Still navigate to AI Coach
+      }
+    }
+    setCoachInitialChatId(thread.id);
+    setSection('coach');
   }
 
   async function handleResetEmpty() {
@@ -595,7 +1008,7 @@ export default function App() {
   if (!authReady) {
     return (
       <div className="min-h-dvh bg-canvas flex flex-col items-center justify-center gap-3 text-ink">
-        <span className="font-display text-2xl font-bold tracking-tight text-navy-900">PAUSE</span>
+        <span className="font-display text-2xl font-bold tracking-tight text-ink">PAUSE</span>
         <Loader2 className="w-5 h-5 text-emerald-brand animate-spin" />
       </div>
     );
@@ -639,7 +1052,7 @@ export default function App() {
   if (cloudLoading && hydratedUidRef.current !== user.uid) {
     return (
       <div className="min-h-dvh bg-canvas flex flex-col items-center justify-center gap-3 text-ink px-5 text-center">
-        <span className="font-display text-2xl font-bold tracking-tight text-navy-900">PAUSE</span>
+        <span className="font-display text-2xl font-bold tracking-tight text-ink">PAUSE</span>
         <Loader2 className="w-5 h-5 text-emerald-brand animate-spin" />
         <p className="text-sm text-ink-secondary">Loading your private PAUSE account...</p>
       </div>
@@ -718,7 +1131,7 @@ export default function App() {
         <header className="sticky top-0 z-30 h-14 sm:h-16 bg-surface/95 backdrop-blur-md border-b border-line">
           <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
             <div className="flex items-center gap-3 min-w-0">
-              <span className="lg:hidden font-display text-lg font-bold tracking-tight text-navy-900 shrink-0">
+              <span className="lg:hidden font-display text-lg font-bold tracking-tight text-ink shrink-0">
                 PAUSE
               </span>
               <span className="hidden lg:inline text-sm font-semibold text-ink truncate">
@@ -738,6 +1151,17 @@ export default function App() {
                 className="min-h-[40px] min-w-[40px] rounded-xl border border-line bg-surface hover:bg-surface-muted text-ink-secondary hover:text-ink inline-flex items-center justify-center transition-colors cursor-pointer"
               >
                 {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowScanReceiptModal(true)}
+                aria-label="Scan receipt"
+                title="Scan receipt photo"
+                className="min-h-[40px] px-3 sm:px-3.5 rounded-xl border border-line bg-surface hover:border-emerald-brand text-ink text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <ScanLine className="w-4 h-4 text-emerald-brand" />
+                <span className="hidden sm:inline">Scan receipt</span>
+                <span className="sm:hidden">Scan</span>
               </button>
               <button
                 type="button"
@@ -767,9 +1191,15 @@ export default function App() {
               }}
               onSweepUnused={handleSweepUnused}
               onRevertSweep={handleRevertSweep}
+              onChangeBudget={handleBudgetChange}
               onToggleChallenge={handleToggleChallenge}
               onSaveInsights={handleSaveInsights}
               onQuickSetup={handleQuickSetup}
+              onExecuteCoachAction={handleExecuteCoachAction}
+              onUndoCoachAction={handleUndoCoachAction}
+              onSwitchCoachTxAccount={handleSwitchCoachTxAccount}
+              onSwitchCoachIncomeMode={handleSwitchCoachIncomeMode}
+              onOpenCoachWithThread={(thread) => void handleOpenCoachWithThread(thread)}
             />
           )}
 
@@ -789,6 +1219,17 @@ export default function App() {
               onSaveTransaction={handleSaveTransaction}
               onDeleteTransaction={handleDeleteTransaction}
               onOpenCoach={() => setSection('coach')}
+              onOpenScanReceipt={() => setShowScanReceiptModal(true)}
+            />
+          )}
+
+          {section === 'bank' && (
+            <BankView
+              userId={user.uid}
+              currency={state.currency}
+              existingTransactions={state.transactions}
+              onImportTransactions={handleImportBankTransactions}
+              onGoSettings={() => setSection('settings')}
             />
           )}
 
@@ -820,6 +1261,12 @@ export default function App() {
               snapshot={snapshot}
               prefillPrompt={coachPrefill}
               onClearPrefill={() => setCoachPrefill(null)}
+              initialChatId={coachInitialChatId}
+              onClearInitialChatId={() => setCoachInitialChatId(null)}
+              onExecuteAction={handleExecuteCoachAction}
+              onUndoAction={handleUndoCoachAction}
+              onSwitchTxAccount={handleSwitchCoachTxAccount}
+              onSwitchIncomeMode={handleSwitchCoachIncomeMode}
             />
           )}
 
@@ -863,6 +1310,22 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Receipt Scanner Modal (accessible from header and Ledger) */}
+      <ReceiptScannerModal
+        open={showScanReceiptModal}
+        currency={state.currency}
+        accountBalances={{
+          personal: finances.personalBalance,
+          savings: finances.savingsBalance,
+          emergency: finances.emergencyBalance,
+        }}
+        onClose={() => setShowScanReceiptModal(false)}
+        onSaveExpense={(tx) => {
+          handleSaveTransaction(tx, false);
+          showToast(`Receipt expense logged: ${tx.description} (${formatMoney(tx.amount, state.currency)})`);
+        }}
+      />
 
       {/* Transient toast confirmation */}
       {toast && (
@@ -939,7 +1402,7 @@ export default function App() {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            {(['budget', 'goals', 'subscriptions', 'settings'] as SectionId[]).map((id) => {
+            {(['bank', 'budget', 'goals', 'subscriptions', 'settings'] as SectionId[]).map((id) => {
               const item = NAV_ITEMS.find((n) => n.id === id)!;
               const Icon = item.icon;
               const active = section === id;

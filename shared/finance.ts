@@ -164,6 +164,10 @@ export interface ComputedFinances {
     overBy: number;
   }[];
   daysRemaining: number;
+  allowanceMode: 'auto' | 'weekly' | 'daily';
+  autoWeeklyAllowance: number;
+  autoDailyAllowance: number;
+  weeklyAllowance: number;
   dailyAllowance: number;
   spentToday: number;
   remainingDailyAllowance: number;
@@ -218,14 +222,8 @@ export function computeFinances(state: PauseState): ComputedFinances {
   const sourcesSum = state.budget.incomeSources.reduce((s, src) => s + Math.max(0, src.amount), 0);
   const plannedIncome = Math.max(0, state.budget.monthlyIncome > 0 ? state.budget.monthlyIncome : sourcesSum);
 
-  // Salary that has arrived replaces the planned amount, so it is not counted twice
-  const salaryReceived = monthTransactions
-    .filter((tx) => tx.type === 'income' && tx.category === 'Salary')
-    .reduce((sum, tx) => sum + tx.amount, 0);
-  const expectedIncome = Math.max(0, plannedIncome - salaryReceived);
-
-  // Income to budget with this month = received so far + still expected
-  const monthlyIncome = txMonthlyIncome + expectedIncome;
+  // Total cash received for the month = fixed monthly income + income transactions logged this month
+  const monthlyIncome = plannedIncome + txMonthlyIncome;
   const extraMonthlyIncome = txMonthlyIncome;
   const allocationIncome = monthlyIncome;
 
@@ -238,10 +236,6 @@ export function computeFinances(state: PauseState): ComputedFinances {
   const monthlySavingsRate =
     monthlyIncome > 0 ? Math.round(((monthlyIncome - monthlyExpenses) / monthlyIncome) * 100) : 0;
 
-  const allTimeIncome = state.transactions
-    .filter((tx) => tx.type === 'income')
-    .reduce((sum, tx) => sum + tx.amount, 0);
-
   const allTimePersonalExpenses = state.transactions
     .filter((tx) => tx.type === 'expense' && (tx.debitAccount ?? 'personal') === 'personal')
     .reduce((sum, tx) => sum + tx.amount, 0);
@@ -252,8 +246,10 @@ export function computeFinances(state: PauseState): ComputedFinances {
     .filter((tx) => tx.type === 'expense' && tx.debitAccount === 'emergency')
     .reduce((sum, tx) => sum + tx.amount, 0);
 
-  // Split expected income with Budget Planner % and each logged income with its own mode (auto / no split / custom)
-  const expectedSplit = computeAllocationSplit(expectedIncome, state.budget);
+  // Split fixed income with Budget Planner % only when user chose Split (not No split)
+  const plannedSplit = state.budget.splitMonthlyIncome
+    ? computeAllocationSplit(plannedIncome, state.budget)
+    : { savings: 0, essentials: 0, personal: 0, emergency: 0 };
   const sumTxSplits = (txs: Transaction[]): AllocationSplit =>
     txs
       .filter((tx) => tx.type === 'income')
@@ -271,15 +267,20 @@ export function computeFinances(state: PauseState): ComputedFinances {
       );
 
   const monthlyTxSplit = sumTxSplits(monthTransactions);
+  const allTimeTxSplit = sumTxSplits(state.transactions);
 
   const budgetAmounts: AllocationSplit = {
-    savings: expectedSplit.savings + monthlyTxSplit.savings,
+    savings: plannedSplit.savings + monthlyTxSplit.savings,
     essentials: 0,
-    personal: expectedSplit.personal + monthlyTxSplit.personal,
-    emergency: expectedSplit.emergency + monthlyTxSplit.emergency,
+    personal: plannedSplit.personal + monthlyTxSplit.personal,
+    emergency: plannedSplit.emergency + monthlyTxSplit.emergency,
   };
-  // Balances use only money that has actually arrived. Expected income is for planning.
-  const allTimeAllocated = sumTxSplits(state.transactions);
+  const allTimeAllocated: AllocationSplit = {
+    savings: plannedSplit.savings + allTimeTxSplit.savings,
+    essentials: 0,
+    personal: plannedSplit.personal + allTimeTxSplit.personal,
+    emergency: plannedSplit.emergency + allTimeTxSplit.emergency,
+  };
 
   const personalBalance =
     (state.budget.startingBalance || 0) +
@@ -313,27 +314,36 @@ export function computeFinances(state: PauseState): ComputedFinances {
   }
 
   const daysRemaining = getDaysRemainingInMonth();
-  const totalSpendingBudget = budgetAmounts.personal;
-  const spentBeforeToday =
-    monthTransactions
-      .filter((tx) => tx.type === 'expense' && (tx.debitAccount ?? 'personal') === 'personal' && tx.date < today)
-      .reduce((s, tx) => s + tx.amount, 0) + unbilledSubscriptionsTotal;
   const spentToday = monthTransactions
     .filter((tx) => tx.type === 'expense' && (tx.debitAccount ?? 'personal') === 'personal' && tx.date === today)
     .reduce((s, tx) => s + tx.amount, 0);
 
-  // Daily Spending Allowance formula: Available personal spending budget / Remaining days
-  const availableBeforeToday = Math.max(0, totalSpendingBudget - spentBeforeToday);
-  const baseDailyFromPersonal = Math.max(0, budgetAmounts.personal - spentBeforeToday) / daysRemaining;
+  // Auto Daily Spending Allowance formula: (Personal spending balance / 4 weeks) / 7 days.
+  // Use start-of-day personal balance (personalBalance + spentToday) so today's limit stays
+  // steady as expenses are logged today and remainingDailyAllowance = dailyAllowance - spentToday.
+  const personalBalanceStartOfDay = Math.max(0, personalBalance + spentToday);
+  const autoWeeklyAllowance = Math.max(0, Math.round(personalBalanceStartOfDay / 4));
+  const autoDailyAllowance = Math.max(0, Math.round(personalBalanceStartOfDay / 4 / 7));
 
-  const dailyAllowance =
-    state.budget.allowanceRollover === 'carry_forward'
-      ? Math.max(0, Math.round(availableBeforeToday / daysRemaining))
-      : Math.max(0, Math.round(Math.min(availableBeforeToday / daysRemaining, totalSpendingBudget / 30)));
+  const rawMode = state.budget.allowanceMode;
+  const allowanceMode: 'auto' | 'weekly' | 'daily' =
+    rawMode === 'weekly' || rawMode === 'daily' ? rawMode : 'auto';
+  const customRaw = Number(state.budget.customAllowanceAmount);
+  const hasCustom = Number.isFinite(customRaw) && customRaw > 0;
 
-  // Unused allowance available to sweep into savings today
-  const carryForwardUnused = Math.max(0, Math.round(baseDailyFromPersonal - spentToday));
+  let weeklyAllowance = autoWeeklyAllowance;
+  let dailyAllowance = autoDailyAllowance;
+
+  if (allowanceMode === 'weekly' && hasCustom) {
+    weeklyAllowance = Math.max(0, Math.round(customRaw));
+    dailyAllowance = Math.max(0, Math.round(customRaw / 7));
+  } else if (allowanceMode === 'daily' && hasCustom) {
+    dailyAllowance = Math.max(0, Math.round(customRaw));
+    weeklyAllowance = Math.max(0, Math.round(customRaw * 7));
+  }
+
   const remainingDailyAllowance = dailyAllowance - spentToday;
+  const carryForwardUnused = Math.max(0, Math.round(remainingDailyAllowance));
 
   // Expense category breakdown
   const catMap = new Map<string, number>();
@@ -374,15 +384,14 @@ export function computeFinances(state: PauseState): ComputedFinances {
     return sub.usageRating === 'rarely' || (sub.usageRating === 'occasional' && highShare);
   });
 
-  // Goals totals & Savings balance (past savings account + automatic savings split + goals + unallocated sweeps)
+  // Goals are tracked independently so "already saved" never inflates the live savings balance.
   const totalGoalsSaved = state.goals.reduce((s, g) => s + g.currentAmount, 0);
   const totalGoalsTarget = state.goals.reduce((s, g) => s + g.targetAmount, 0);
   const savingsBalance = Math.max(
     0,
     (state.budget.startingSavings || 0) +
       allTimeAllocated.savings +
-      totalGoalsSaved +
-      (state.goals.length === 0 ? Math.max(0, state.budget.sweptToSavings) : 0) -
+      Math.max(0, state.budget.sweptToSavings) -
       allTimeSavingsExpenses
   );
 
@@ -452,6 +461,10 @@ export function computeFinances(state: PauseState): ComputedFinances {
     remainingTotalSpending,
     overBudgetWarnings,
     daysRemaining,
+    allowanceMode,
+    autoWeeklyAllowance,
+    autoDailyAllowance,
+    weeklyAllowance,
     dailyAllowance,
     spentToday,
     remainingDailyAllowance,
@@ -501,9 +514,15 @@ export function computeGoalSchedule(goal: SavingsGoal): {
 
 export function buildFinancialSnapshot(state: PauseState): FinancialSnapshotPayload {
   const f = computeFinances(state);
+  const splitPcts = getEffectiveSplitPcts(state.budget);
   return {
     currency: state.currency,
     totalBalance: Math.round(f.totalBalance),
+    personalBalance: Math.round(f.personalBalance),
+    savingsBalance: Math.round(f.savingsBalance),
+    emergencyBalance: Math.round(f.emergencyBalance),
+    splitMonthlyIncome: Boolean(state.budget.splitMonthlyIncome),
+    budgetSplitPcts: splitPcts,
     monthlyIncome: Math.round(f.monthlyIncome),
     monthlyExpenses: Math.round(f.monthlyExpenses),
     monthlySavings: Math.round(f.monthlyNetSavings),
@@ -518,24 +537,32 @@ export function buildFinancialSnapshot(state: PauseState): FinancialSnapshotPayl
     spentToday: Math.round(f.spentToday),
     remainingDailyAllowance: Math.round(f.remainingDailyAllowance),
     daysRemaining: f.daysRemaining,
-    topCategories: f.categoryTotals.slice(0, 6),
+    topCategories: f.categoryTotals.slice(0, 8),
+    monthlyHistory: f.monthlyChartData,
     recentTransactions: [...state.transactions]
-      .sort((a, b) => (a.date < b.date ? 1 : -1))
-      .slice(0, 12)
+      .sort((a, b) => (a.date !== b.date ? (a.date < b.date ? 1 : -1) : b.createdAt - a.createdAt))
+      .slice(0, 25)
       .map((t) => ({
+        id: t.id,
         date: t.date,
         type: t.type,
         category: t.category,
+        description: t.description,
         amount: t.amount,
+        ...(t.type === 'expense' && t.debitAccount ? { debitAccount: t.debitAccount } : {}),
+        ...(t.type === 'income' && t.skipAllocation ? { skipAllocation: true } : {}),
+        ...(t.type === 'income' && t.skipAllocation && t.targetAccount
+          ? { targetAccount: t.targetAccount }
+          : {}),
       })),
     goals: state.goals.map((g) => ({
-      category: g.category,
+      name: g.name,
       currentAmount: g.currentAmount,
       targetAmount: g.targetAmount,
       targetDate: g.targetDate,
     })),
     subscriptions: state.subscriptions.map((s) => ({
-      category: s.category,
+      name: s.name,
       monthlyCost: s.monthlyCost,
       active: s.active,
       usageRating: s.usageRating,
@@ -576,7 +603,6 @@ export function evaluatePurchaseMath(
       verdict = 'affordable';
     }
   } else {
-    // Non-essential purchase
     if (
       remainingBalanceAfter < snapshot.upcomingSubscriptionsTotal ||
       price >= snapshot.budget.personal * 0.85 ||
@@ -590,7 +616,6 @@ export function evaluatePurchaseMath(
     }
   }
 
-  // Savings plan that protects existing savings & emergency fund
   const safeMonthlySlice = Math.max(500, Math.min(monthlyDiscretionaryCapacity * 1.4, snapshot.plannedIncome * 0.1));
   const suggestedWeeklySave = Math.max(100, Math.round(safeMonthlySlice / 4 / 25) * 25);
   const weeksToSave = Math.max(1, Math.ceil(price / suggestedWeeklySave));

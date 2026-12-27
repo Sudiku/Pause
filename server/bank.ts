@@ -26,7 +26,11 @@ export function createDemoBankProvider(): BankProvider {
 }
 
 export function createBankProvider(env: NodeJS.ProcessEnv): BankProvider | null {
-  return env.BANK_PROVIDER === 'demo' ? createDemoBankProvider() : null;
+  const mode = env.BANK_PROVIDER?.trim().toLowerCase();
+  if (mode === 'off' || mode === 'false' || mode === 'disabled') {
+    return null;
+  }
+  return createDemoBankProvider();
 }
 
 function isRealDate(value: unknown): value is string {
@@ -38,7 +42,6 @@ function isRealDate(value: unknown): value is string {
 /** Bank routes. They must be mounted behind the sign-in check and a JSON body parser. */
 export function createBankRouter(provider: BankProvider | null): Router {
   const router = Router();
-
   router.use((_req, res, next) => {
     if (provider) next();
     else res.status(503).json({ error: 'Bank linking is not set up yet.' });

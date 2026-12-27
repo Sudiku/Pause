@@ -16,6 +16,7 @@ import {
 import { db, handleFirestoreError, OperationType } from '../firebase.ts';
 import type {
   ChatMessage,
+  CoachAction,
   CoachChatThread,
   PauseState,
   SavingsGoal,
@@ -34,11 +35,14 @@ const WORKSPACE_KEYS = new Set([
   'startingBalance',
   'startingSavings',
   'monthlyIncome',
+  'splitMonthlyIncome',
   'savingsPct',
   'essentialsPct',
   'personalPct',
   'emergencyPct',
   'allowanceRollover',
+  'allowanceMode',
+  'customAllowanceAmount',
   'sweptToSavings',
   'streakDays',
   'lastCheckInDate',
@@ -48,12 +52,18 @@ const WORKSPACE_KEYS = new Set([
   'updatedAt',
 ]);
 
+const OPTIONAL_WORKSPACE_KEYS = new Set(['allowanceMode', 'customAllowanceAmount']);
+
 function hasValidWorkspaceShape(data: Record<string, unknown>, uid: string): boolean {
   if (data.ownerId !== uid) return false;
   if (!data.createdAt || typeof data.createdAt !== 'object' || !('seconds' in data.createdAt)) {
     return false;
   }
-  return Object.keys(data).every((key) => WORKSPACE_KEYS.has(key));
+  const keys = Object.keys(data);
+  return (
+    keys.every((key) => WORKSPACE_KEYS.has(key)) &&
+    Array.from(WORKSPACE_KEYS).every((k) => OPTIONAL_WORKSPACE_KEYS.has(k) || k in data)
+  );
 }
 
 function safeCurrency(val: unknown): PauseState['currency'] {
@@ -83,11 +93,17 @@ function toWorkspacePayload(uid: string, state: PauseState) {
     startingBalance: clamp(state.budget.startingBalance, 0, 100_000_000),
     startingSavings: clamp(state.budget.startingSavings, 0, 100_000_000),
     monthlyIncome: clamp(state.budget.monthlyIncome, 0, 100_000_000),
+    splitMonthlyIncome: Boolean(state.budget.splitMonthlyIncome),
     savingsPct: clamp(state.budget.savingsPct, 0, 100),
     essentialsPct: clamp(state.budget.essentialsPct, 0, 100),
     personalPct: clamp(state.budget.personalPct, 0, 100),
     emergencyPct: clamp(state.budget.emergencyPct, 0, 100),
     allowanceRollover: state.budget.allowanceRollover,
+    allowanceMode:
+      state.budget.allowanceMode === 'weekly' || state.budget.allowanceMode === 'daily'
+        ? state.budget.allowanceMode
+        : 'auto',
+    customAllowanceAmount: clamp(Number(state.budget.customAllowanceAmount ?? 0), 0, 100_000_000),
     sweptToSavings: clamp(state.budget.sweptToSavings, 0, 100_000_000),
     streakDays: clamp(state.gamification.streakDays, 0, 10_000),
     lastCheckInDate: safeDate(state.gamification.lastCheckInDate, getTodayISO()),
@@ -197,6 +213,8 @@ export async function loadOrCreateUserWorkspace(uid: string): Promise<PauseState
         startingBalance,
         startingSavings,
         monthlyIncome,
+        splitMonthlyIncome:
+          typeof d.splitMonthlyIncome === 'boolean' ? d.splitMonthlyIncome : monthlyIncome > 0,
         incomeSources: monthlyIncome > 0
           ? [{ id: 'inc-main', name: 'Monthly income', amount: monthlyIncome, frequency: 'monthly' }]
           : [],
@@ -205,6 +223,9 @@ export async function loadOrCreateUserWorkspace(uid: string): Promise<PauseState
         personalPct: clamp(Number(d.personalPct), 0, 100),
         emergencyPct: clamp(Number(d.emergencyPct), 0, 100),
         allowanceRollover: d.allowanceRollover === 'sweep_to_savings' ? 'sweep_to_savings' : 'carry_forward',
+        allowanceMode:
+          d.allowanceMode === 'weekly' || d.allowanceMode === 'daily' ? d.allowanceMode : 'auto',
+        customAllowanceAmount: clamp(Number(d.customAllowanceAmount ?? 0), 0, 100_000_000),
         sweptToSavings: clamp(Number(d.sweptToSavings), 0, 100_000_000),
       },
       transactions,
@@ -246,11 +267,17 @@ export async function saveWorkspaceMeta(uid: string, state: PauseState): Promise
     startingBalance: clamp(state.budget.startingBalance, 0, 100_000_000),
     startingSavings: clamp(state.budget.startingSavings, 0, 100_000_000),
     monthlyIncome: clamp(state.budget.monthlyIncome, 0, 100_000_000),
+    splitMonthlyIncome: Boolean(state.budget.splitMonthlyIncome),
     savingsPct: clamp(state.budget.savingsPct, 0, 100),
     essentialsPct: clamp(state.budget.essentialsPct, 0, 100),
     personalPct: clamp(state.budget.personalPct, 0, 100),
     emergencyPct: clamp(state.budget.emergencyPct, 0, 100),
     allowanceRollover: state.budget.allowanceRollover === 'sweep_to_savings' ? 'sweep_to_savings' : 'carry_forward',
+    allowanceMode:
+      state.budget.allowanceMode === 'weekly' || state.budget.allowanceMode === 'daily'
+        ? state.budget.allowanceMode
+        : 'auto',
+    customAllowanceAmount: clamp(Number(state.budget.customAllowanceAmount ?? 0), 0, 100_000_000),
     sweptToSavings: clamp(state.budget.sweptToSavings, 0, 100_000_000),
     streakDays: clamp(state.gamification.streakDays, 0, 10_000),
     lastCheckInDate: safeDate(state.gamification.lastCheckInDate, getTodayISO()),
@@ -450,6 +477,195 @@ export async function deleteWaitingCloud(uid: string, id: string): Promise<void>
   }
 }
 
+function sanitizeCoachActions(raw: unknown): CoachAction[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const cleaned: CoachAction[] = [];
+  for (const item of raw.slice(0, 4)) {
+    if (!item || typeof item !== 'object') continue;
+    const a = item as Record<string, unknown>;
+    const id = safeStr(a.id, 64, '');
+    const label = safeStr(a.label, 140, '');
+    const status =
+      a.status === 'applied' || a.status === 'dismissed' || a.status === 'undone'
+        ? a.status
+        : 'pending';
+    if (!id || !label) continue;
+
+    if (a.kind === 'add_transaction') {
+      const amount = clamp(Number(a.amount), 0.01, 100_000_000);
+      const description = safeStr(a.description, 80, '');
+      if (!description) continue;
+      const txId = safeStr(a.txId, 128, '');
+      const debit =
+        a.debitAccount === 'savings' || a.debitAccount === 'emergency' || a.debitAccount === 'personal'
+          ? a.debitAccount
+          : undefined;
+      const target =
+        a.targetAccount === 'savings' || a.targetAccount === 'emergency' || a.targetAccount === 'personal'
+          ? a.targetAccount
+          : undefined;
+      cleaned.push({
+        id,
+        kind: 'add_transaction',
+        label,
+        ...(txId ? { txId } : {}),
+        txType: a.txType === 'income' ? 'income' : 'expense',
+        category: safeStr(a.category, 40, 'Other') as Transaction['category'],
+        amount,
+        description,
+        paymentMethod:
+          a.paymentMethod === 'Cash' || a.paymentMethod === 'Bank transfer' ? a.paymentMethod : 'Card',
+        ...(debit ? { debitAccount: debit } : {}),
+        ...(typeof a.accountSpecified === 'boolean' ? { accountSpecified: a.accountSpecified } : {}),
+        ...(typeof a.skipAllocation === 'boolean' ? { skipAllocation: a.skipAllocation } : {}),
+        ...(target ? { targetAccount: target } : {}),
+        status,
+      });
+    } else if (a.kind === 'update_transaction') {
+      const txId = safeStr(a.txId, 128, '');
+      if (!txId) continue;
+      const debit =
+        a.debitAccount === 'savings' || a.debitAccount === 'emergency' || a.debitAccount === 'personal'
+          ? a.debitAccount
+          : undefined;
+      const target =
+        a.targetAccount === 'savings' || a.targetAccount === 'emergency' || a.targetAccount === 'personal'
+          ? a.targetAccount
+          : undefined;
+      cleaned.push({
+        id,
+        kind: 'update_transaction',
+        label,
+        txId,
+        ...(typeof a.amount === 'number' && Number.isFinite(a.amount)
+          ? { amount: clamp(a.amount, 0.01, 100_000_000) }
+          : {}),
+        ...(typeof a.description === 'string' && a.description.trim()
+          ? { description: safeStr(a.description, 80, '') }
+          : {}),
+        ...(typeof a.category === 'string' && a.category.trim()
+          ? { category: safeStr(a.category, 40, 'Other') as Transaction['category'] }
+          : {}),
+        ...(a.paymentMethod === 'Cash' || a.paymentMethod === 'Bank transfer' || a.paymentMethod === 'Card'
+          ? { paymentMethod: a.paymentMethod }
+          : {}),
+        ...(debit ? { debitAccount: debit } : {}),
+        ...(typeof a.skipAllocation === 'boolean' ? { skipAllocation: a.skipAllocation } : {}),
+        ...(target ? { targetAccount: target } : {}),
+        status,
+      });
+    } else if (a.kind === 'delete_transaction') {
+      const txId = safeStr(a.txId, 128, '');
+      if (!txId) continue;
+      cleaned.push({
+        id,
+        kind: 'delete_transaction',
+        label,
+        txId,
+        ...(typeof a.description === 'string' && a.description.trim()
+          ? { description: safeStr(a.description, 80, '') }
+          : {}),
+        ...(typeof a.amount === 'number' && Number.isFinite(a.amount)
+          ? { amount: clamp(a.amount, 0.01, 100_000_000) }
+          : {}),
+        status,
+      });
+    } else if (a.kind === 'add_waiting') {
+      const itemName = safeStr(a.item, 140, '');
+      const price = clamp(Number(a.price), 0.01, 100_000_000);
+      if (!itemName) continue;
+      cleaned.push({
+        id,
+        kind: 'add_waiting',
+        label,
+        item: itemName,
+        price,
+        essential: Boolean(a.essential),
+        verdict:
+          a.verdict === 'affordable' || a.verdict === 'not_recommended' ? a.verdict : 'wait',
+        reason: safeStr(a.reason, 320, 'Paused for review.'),
+        status,
+      });
+    } else if (a.kind === 'update_budget_split') {
+      const savingsPct = clamp(Math.round(Number(a.savingsPct)), 0, 100);
+      const personalPct = clamp(Math.round(Number(a.personalPct)), 0, 100);
+      const emergencyPct = clamp(Math.round(Number(a.emergencyPct)), 0, 100);
+      if (savingsPct + personalPct + emergencyPct !== 100) continue;
+      cleaned.push({
+        id,
+        kind: 'update_budget_split',
+        label,
+        savingsPct,
+        personalPct,
+        emergencyPct,
+        status,
+      });
+    } else if (a.kind === 'contribute_goal') {
+      const goalName = safeStr(a.goalName, 80, '');
+      const amount = clamp(Number(a.amount), 0.01, 100_000_000);
+      if (!goalName) continue;
+      cleaned.push({
+        id,
+        kind: 'contribute_goal',
+        label,
+        goalName,
+        amount,
+        status,
+      });
+    } else if (a.kind === 'import_transactions' && Array.isArray(a.items)) {
+      const items = a.items
+        .slice(0, 60)
+        .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'))
+        .map((it) => {
+          const txType = it.type === 'income' ? ('income' as const) : ('expense' as const);
+          const debit: Transaction['debitAccount'] =
+            it.debitAccount === 'savings' || it.debitAccount === 'emergency' || it.debitAccount === 'personal'
+              ? it.debitAccount
+              : undefined;
+          const target: Transaction['targetAccount'] =
+            it.targetAccount === 'savings' || it.targetAccount === 'emergency' || it.targetAccount === 'personal'
+              ? it.targetAccount
+              : undefined;
+          const paymentMethod: Transaction['paymentMethod'] =
+            it.paymentMethod === 'Cash' || it.paymentMethod === 'Bank transfer'
+              ? it.paymentMethod
+              : 'Card';
+          return {
+            date: safeDate(it.date, getTodayISO()),
+            type: txType,
+            category: safeStr(it.category, 40, 'Other') as Transaction['category'],
+            amount: clamp(Number(it.amount), 0.01, 100_000_000),
+            description: safeStr(it.description, 120, 'Imported transaction'),
+            paymentMethod,
+            ...(txType === 'expense' && debit ? { debitAccount: debit } : {}),
+            ...(txType === 'income' && typeof it.skipAllocation === 'boolean'
+              ? { skipAllocation: it.skipAllocation }
+              : {}),
+            ...(txType === 'income' && it.skipAllocation === true && target
+              ? { targetAccount: target }
+              : {}),
+          };
+        });
+      if (items.length === 0) continue;
+      const importedTxIds = Array.isArray(a.importedTxIds)
+        ? a.importedTxIds.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, 60)
+        : undefined;
+      cleaned.push({
+        id,
+        kind: 'import_transactions',
+        label,
+        ...(typeof a.fileName === 'string' && a.fileName.trim()
+          ? { fileName: safeStr(a.fileName, 80, 'Spreadsheet') }
+          : {}),
+        items,
+        ...(importedTxIds && importedTxIds.length > 0 ? { importedTxIds } : {}),
+        status,
+      });
+    }
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 export async function loadCoachChatsCloud(uid: string): Promise<CoachChatThread[]> {
   try {
     const snap = await getDocs(
@@ -470,12 +686,16 @@ export async function loadCoachChatsCloud(uid: string): Promise<CoachChatThread[
                   (m.role === 'user' || m.role === 'assistant')
               )
               .slice(-40)
-              .map((m) => ({
-                id: safeStr(m.id, 64, `m-${Math.random().toString(36).slice(2, 8)}`),
-                role: m.role === 'user' ? 'user' : 'assistant',
-                text: String(m.text).slice(0, 6000),
-                timestamp: Number.isFinite(Number(m.timestamp)) ? Number(m.timestamp) : Date.now(),
-              }));
+              .map((m) => {
+                const actions = sanitizeCoachActions(m.actions);
+                return {
+                  id: safeStr(m.id, 64, `m-${Math.random().toString(36).slice(2, 8)}`),
+                  role: m.role === 'user' ? 'user' : 'assistant',
+                  text: String(m.text).slice(0, 6000),
+                  timestamp: Number.isFinite(Number(m.timestamp)) ? Number(m.timestamp) : Date.now(),
+                  ...(actions ? { actions } : {}),
+                };
+              });
           }
         } catch {
           messages = [];
@@ -579,11 +799,14 @@ export async function clearUserWorkspaceCloud(
       startingBalance: 0,
       startingSavings: 0,
       monthlyIncome: 0,
+      splitMonthlyIncome: false,
       savingsPct: emptyState.budget.savingsPct,
       essentialsPct: emptyState.budget.essentialsPct,
       personalPct: emptyState.budget.personalPct,
       emergencyPct: emptyState.budget.emergencyPct,
       allowanceRollover: emptyState.budget.allowanceRollover,
+      allowanceMode: 'auto',
+      customAllowanceAmount: 0,
       sweptToSavings: 0,
       streakDays: 0,
       lastCheckInDate: emptyState.gamification.lastCheckInDate,

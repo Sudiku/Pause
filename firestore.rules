@@ -41,15 +41,15 @@ service cloud.firestore {
     function isValidWorkspace(data, userId) {
       return data.keys().hasAll([
           'ownerId', 'currency', 'isDemoMode', 'startingBalance', 'startingSavings', 'monthlyIncome',
-          'savingsPct', 'essentialsPct', 'personalPct', 'emergencyPct',
+          'splitMonthlyIncome', 'savingsPct', 'essentialsPct', 'personalPct', 'emergencyPct',
           'allowanceRollover', 'sweptToSavings', 'streakDays',
           'lastCheckInDate', 'skippedSavingsTotal', 'skippedCount',
           'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'ownerId', 'currency', 'isDemoMode', 'startingBalance', 'startingSavings', 'monthlyIncome',
-          'savingsPct', 'essentialsPct', 'personalPct', 'emergencyPct',
-          'allowanceRollover', 'sweptToSavings', 'streakDays',
+          'splitMonthlyIncome', 'savingsPct', 'essentialsPct', 'personalPct', 'emergencyPct',
+          'allowanceRollover', 'allowanceMode', 'customAllowanceAmount', 'sweptToSavings', 'streakDays',
           'lastCheckInDate', 'skippedSavingsTotal', 'skippedCount',
           'createdAt', 'updatedAt'
         ])
@@ -59,11 +59,14 @@ service cloud.firestore {
         && isNumRange(data.startingBalance, 0, 100000000)
         && isNumRange(data.startingSavings, 0, 100000000)
         && isNumRange(data.monthlyIncome, 0, 100000000)
+        && data.splitMonthlyIncome is bool
         && isNumRange(data.savingsPct, 0, 100)
         && isNumRange(data.essentialsPct, 0, 100)
         && isNumRange(data.personalPct, 0, 100)
         && isNumRange(data.emergencyPct, 0, 100)
         && data.allowanceRollover is string && data.allowanceRollover in ['carry_forward', 'sweep_to_savings']
+        && (!('allowanceMode' in data) || (data.allowanceMode is string && data.allowanceMode in ['auto', 'weekly', 'daily']))
+        && (!('customAllowanceAmount' in data) || isNumRange(data.customAllowanceAmount, 0, 100000000))
         && isNumRange(data.sweptToSavings, 0, 100000000)
         && isNumRange(data.streakDays, 0, 10000)
         && isValidDateString(data.lastCheckInDate)
@@ -160,8 +163,8 @@ service cloud.firestore {
         && (
           incoming().diff(existing()).affectedKeys().hasOnly([
             'currency', 'isDemoMode', 'startingBalance', 'startingSavings', 'monthlyIncome',
-            'savingsPct', 'essentialsPct', 'personalPct', 'emergencyPct',
-            'allowanceRollover', 'sweptToSavings', 'streakDays',
+            'splitMonthlyIncome', 'savingsPct', 'essentialsPct', 'personalPct', 'emergencyPct',
+            'allowanceRollover', 'allowanceMode', 'customAllowanceAmount', 'sweptToSavings', 'streakDays',
             'lastCheckInDate', 'skippedSavingsTotal', 'skippedCount',
             'updatedAt'
           ])

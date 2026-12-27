@@ -18,6 +18,7 @@ export const CURRENCIES: CurrencyMeta[] = [
 export type SectionId =
   | 'dashboard'
   | 'transactions'
+  | 'bank'
   | 'budget'
   | 'goals'
   | 'coach'
@@ -107,6 +108,17 @@ export interface Transaction {
   createdAt: number;
 }
 
+export interface ScannedReceipt {
+  merchant: string;
+  description: string;
+  amount: number;
+  date: string; // YYYY-MM-DD
+  category: TransactionCategory;
+  paymentMethod: PaymentMethod;
+  itemsSummary?: string;
+  source: 'sarvam' | 'gemini';
+}
+
 export interface IncomeSource {
   id: string;
   name: string;
@@ -116,16 +128,21 @@ export interface IncomeSource {
 
 export type AllowanceRolloverMode = 'carry_forward' | 'sweep_to_savings';
 
+export type AllowanceMode = 'auto' | 'weekly' | 'daily';
+
 export interface BudgetPlan {
   startingBalance: number;
   startingSavings: number;
   monthlyIncome: number;
+  splitMonthlyIncome: boolean;
   incomeSources: IncomeSource[];
   savingsPct: number;
   essentialsPct: number;
   personalPct: number;
   emergencyPct: number;
   allowanceRollover: AllowanceRolloverMode;
+  allowanceMode?: AllowanceMode;
+  customAllowanceAmount?: number;
   sweptToSavings: number;
 }
 
@@ -203,11 +220,109 @@ export interface GamificationState {
   challenges: ChallengeItem[];
 }
 
+export type CoachAction =
+  | {
+      id: string;
+      kind: 'add_transaction';
+      label: string;
+      txId?: string;
+      txType: TransactionType;
+      category: TransactionCategory;
+      amount: number;
+      description: string;
+      paymentMethod: PaymentMethod;
+      debitAccount?: DebitAccount;
+      accountSpecified?: boolean;
+      skipAllocation?: boolean;
+      targetAccount?: DebitAccount;
+      status?: 'pending' | 'applied' | 'dismissed' | 'undone';
+    }
+  | {
+      id: string;
+      kind: 'update_transaction';
+      label: string;
+      txId: string;
+      amount?: number;
+      description?: string;
+      category?: TransactionCategory;
+      paymentMethod?: PaymentMethod;
+      debitAccount?: DebitAccount;
+      skipAllocation?: boolean;
+      targetAccount?: DebitAccount;
+      previousSnapshot?: {
+        amount: number;
+        description: string;
+        category: TransactionCategory;
+        paymentMethod: PaymentMethod;
+        debitAccount?: DebitAccount;
+        skipAllocation?: boolean;
+        targetAccount?: DebitAccount;
+      };
+      status?: 'pending' | 'applied' | 'dismissed' | 'undone';
+    }
+  | {
+      id: string;
+      kind: 'delete_transaction';
+      label: string;
+      txId: string;
+      description?: string;
+      amount?: number;
+      status?: 'pending' | 'applied' | 'dismissed' | 'undone';
+    }
+  | {
+      id: string;
+      kind: 'add_waiting';
+      label: string;
+      item: string;
+      price: number;
+      essential: boolean;
+      verdict: Verdict;
+      reason: string;
+      status?: 'pending' | 'applied' | 'dismissed' | 'undone';
+    }
+  | {
+      id: string;
+      kind: 'update_budget_split';
+      label: string;
+      savingsPct: number;
+      personalPct: number;
+      emergencyPct: number;
+      status?: 'pending' | 'applied' | 'dismissed' | 'undone';
+    }
+  | {
+      id: string;
+      kind: 'contribute_goal';
+      label: string;
+      goalName: string;
+      amount: number;
+      status?: 'pending' | 'applied' | 'dismissed' | 'undone';
+    }
+  | {
+      id: string;
+      kind: 'import_transactions';
+      label: string;
+      fileName?: string;
+      items: {
+        date: string;
+        type: TransactionType;
+        category: TransactionCategory;
+        amount: number;
+        description: string;
+        paymentMethod: PaymentMethod;
+        debitAccount?: DebitAccount;
+        skipAllocation?: boolean;
+        targetAccount?: DebitAccount;
+      }[];
+      importedTxIds?: string[];
+      status?: 'pending' | 'applied' | 'dismissed' | 'undone';
+    };
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   timestamp: number;
+  actions?: CoachAction[];
 }
 
 export interface CoachChatThread {
@@ -233,6 +348,15 @@ export interface PauseState {
 export interface FinancialSnapshotPayload {
   currency: CurrencyCode;
   totalBalance: number;
+  personalBalance?: number;
+  savingsBalance?: number;
+  emergencyBalance?: number;
+  splitMonthlyIncome?: boolean;
+  budgetSplitPcts?: {
+    savingsPct: number;
+    personalPct: number;
+    emergencyPct: number;
+  };
   monthlyIncome: number;
   monthlyExpenses: number;
   monthlySavings: number;
@@ -253,20 +377,26 @@ export interface FinancialSnapshotPayload {
   remainingDailyAllowance: number;
   daysRemaining: number;
   topCategories: { category: string; amount: number }[];
+  monthlyHistory?: { label: string; income: number; expenses: number }[];
   recentTransactions: {
+    id?: string;
     date: string;
     type: TransactionType;
     category: string;
+    description: string;
     amount: number;
+    debitAccount?: DebitAccount;
+    skipAllocation?: boolean;
+    targetAccount?: DebitAccount;
   }[];
   goals: {
-    category: string;
+    name: string;
     currentAmount: number;
     targetAmount: number;
     targetDate: string;
   }[];
   subscriptions: {
-    category: string;
+    name: string;
     monthlyCost: number;
     active: boolean;
     usageRating: string;

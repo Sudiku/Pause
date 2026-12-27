@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts';
 import { Plus, Trash2, AlertTriangle } from 'lucide-react';
-import type { BudgetPlan, CurrencyCode, IncomeSource } from '../../shared/types.ts';
+import type { BudgetPlan, CurrencyCode, IncomeSource } from '../types.ts';
 import {
   computeAllocationSplitForTransaction,
   formatMoney,
@@ -9,7 +9,7 @@ import {
   getEffectiveSplitPcts,
   hasCustomTransactionSplit,
   type ComputedFinances,
-} from '../../shared/finance.ts';
+} from '../utils/finance.ts';
 
 interface BudgetPlannerViewProps {
   budget: BudgetPlan;
@@ -219,24 +219,61 @@ export function BudgetPlannerView({
       {/* Main split */}
       <div className="grid grid-cols-1 lg:grid-cols-[1.25fr_1fr] gap-6 items-start">
         <section className="rounded-2xl bg-surface border border-line p-6 space-y-6">
-          <div className="flex flex-wrap items-baseline justify-between gap-2 pb-4 border-b border-line">
-            <div>
-              <h2 className="text-base font-semibold text-ink">Allocation breakdown</h2>
-              <p className="text-xs text-ink-muted tabular-nums">
-                {finances.txMonthlyIncome > 0 && finances.plannedIncome > 0
-                  ? `Based on ${formatMoney(finances.monthlyIncome, currency)} (${formatMoney(finances.txMonthlyIncome, currency)} received + ${formatMoney(finances.monthlyIncome - finances.txMonthlyIncome, currency)} expected)`
-                  : finances.plannedIncome === 0 && finances.txMonthlyIncome > 0
-                    ? `Based on ${formatMoney(finances.monthlyIncome, currency)} income logged this month`
-                    : `Based on ${formatMoney(finances.monthlyIncome, currency)} monthly income`}
-              </p>
+          <div className="space-y-4 pb-4 border-b border-line">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-ink">Allocation breakdown</h2>
+                <p className="text-xs text-ink-muted tabular-nums">
+                  {!budget.splitMonthlyIncome && finances.plannedIncome > 0
+                    ? finances.txMonthlyIncome > 0
+                      ? `Planned ${formatMoney(finances.plannedIncome, currency)} not split · ${formatMoney(finances.txMonthlyIncome, currency)} logged`
+                      : `Planned ${formatMoney(finances.plannedIncome, currency)} saved in Monthly income (No split)`
+                    : finances.txMonthlyIncome > 0 && finances.plannedIncome > 0
+                      ? `Based on ${formatMoney(finances.monthlyIncome, currency)} (${formatMoney(finances.plannedIncome, currency)} fixed + ${formatMoney(finances.txMonthlyIncome, currency)} logged)`
+                      : finances.plannedIncome === 0 && finances.txMonthlyIncome > 0
+                        ? `Based on ${formatMoney(finances.monthlyIncome, currency)} income logged this month`
+                        : `Based on ${formatMoney(finances.monthlyIncome, currency)} monthly income`}
+                </p>
+              </div>
+              <span
+                className={`text-xs font-semibold tabular-nums ${
+                  totalPct === 100 ? 'text-emerald-text' : 'text-amber-text'
+                }`}
+              >
+                Total: {totalPct}% {totalPct === 100 ? '(Balanced)' : '(Adjust to 100%)'}
+              </span>
             </div>
-            <span
-              className={`text-xs font-semibold tabular-nums ${
-                totalPct === 100 ? 'text-emerald-text' : 'text-amber-text'
-              }`}
-            >
-              Total: {totalPct}% {totalPct === 100 ? '(Balanced)' : '(Adjust to 100%)'}
-            </span>
+
+            <div className="rounded-xl bg-canvas border border-line p-3 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold text-ink">Break down planned monthly income</p>
+                <p className="text-[11px] text-ink-muted">
+                  {budget.splitMonthlyIncome
+                    ? 'Applies these percentages to your planned monthly income and future Auto transactions.'
+                    : 'Planned monthly income stays unsplit in Monthly income; percentages below apply to future Auto breakdowns.'}
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-surface-muted shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onChangeBudget({ ...budget, splitMonthlyIncome: false })}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    !budget.splitMonthlyIncome ? 'bg-surface text-ink shadow-sm' : 'text-ink-secondary hover:text-ink'
+                  }`}
+                >
+                  No split
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeBudget({ ...budget, splitMonthlyIncome: true })}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    budget.splitMonthlyIncome ? 'bg-surface text-ink shadow-sm' : 'text-ink-secondary hover:text-ink'
+                  }`}
+                >
+                  Split
+                </button>
+              </div>
+            </div>
           </div>
 
           <div className="space-y-5">
@@ -321,6 +358,88 @@ export function BudgetPlannerView({
                 Save unused
               </button>
             </div>
+          </div>
+
+          {/* Flexible Spending Allowance Pacing */}
+          <div className="pt-5 border-t border-line space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium text-ink">Spending allowance pacing</p>
+                <p className="text-xs text-ink-muted">
+                  Use the automatic formula (Personal balance ÷ 4 ÷ 7) or set your own weekly/daily limit.
+                </p>
+              </div>
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-surface-muted">
+                {([
+                  { id: 'auto', label: 'Auto' },
+                  { id: 'weekly', label: 'Per week' },
+                  { id: 'daily', label: 'Per day' },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      onChangeBudget({
+                        ...budget,
+                        allowanceMode: opt.id,
+                        customAllowanceAmount:
+                          opt.id === 'auto'
+                            ? 0
+                            : opt.id === 'weekly'
+                              ? finances.weeklyAllowance || finances.autoWeeklyAllowance
+                              : finances.dailyAllowance || finances.autoDailyAllowance,
+                      })
+                    }
+                    className={`min-h-[34px] px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                      (budget.allowanceMode ?? 'auto') === opt.id
+                        ? 'bg-surface text-ink shadow-sm'
+                        : 'text-ink-secondary'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {(budget.allowanceMode ?? 'auto') === 'auto' ? (
+              <p className="text-xs text-ink-muted tabular-nums">
+                Auto rate: <strong className="text-ink">{formatMoney(finances.autoWeeklyAllowance, currency)}/week</strong>{' '}
+                · {formatMoney(finances.autoDailyAllowance, currency)}/day
+              </p>
+            ) : (
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    aria-label={budget.allowanceMode === 'weekly' ? 'Custom weekly spending limit' : 'Custom daily spending limit'}
+                    min={0}
+                    step="any"
+                    value={budget.customAllowanceAmount ? budget.customAllowanceAmount : ''}
+                    onChange={(e) => {
+                      const v = e.target.value === '' ? 0 : Math.max(0, Number(e.target.value));
+                      if (Number.isFinite(v)) {
+                        onChangeBudget({ ...budget, customAllowanceAmount: Math.round(v) });
+                      }
+                    }}
+                    placeholder={
+                      budget.allowanceMode === 'weekly'
+                        ? String(finances.autoWeeklyAllowance)
+                        : String(finances.autoDailyAllowance)
+                    }
+                    className="w-32 min-h-[38px] px-3 rounded-lg bg-canvas border border-line text-sm tabular-nums text-ink"
+                  />
+                  <span className="text-xs text-ink-muted">
+                    {currency} / {budget.allowanceMode === 'weekly' ? 'week' : 'day'}
+                  </span>
+                </div>
+                <span className="text-xs text-emerald-text tabular-nums">
+                  {budget.allowanceMode === 'weekly'
+                    ? `= ${formatMoney(finances.dailyAllowance, currency)}/day`
+                    : `= ${formatMoney(finances.weeklyAllowance, currency)}/week`}
+                </span>
+              </div>
+            )}
           </div>
         </section>
 

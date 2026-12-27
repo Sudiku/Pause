@@ -1,5 +1,5 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { Plus, Pencil, Trash2, Search, X, Sparkles } from 'lucide-react';
+import { Plus, Pencil, Trash2, Search, X, Sparkles, ScanLine } from 'lucide-react';
 import {
   EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
@@ -38,6 +38,7 @@ interface TransactionsViewProps {
   onSaveTransaction: (tx: Transaction, isEdit: boolean) => void;
   onDeleteTransaction: (id: string) => void;
   onOpenCoach: () => void;
+  onOpenScanReceipt?: () => void;
 }
 
 export function TransactionsView({
@@ -51,6 +52,7 @@ export function TransactionsView({
   onSaveTransaction,
   onDeleteTransaction,
   onOpenCoach,
+  onOpenScanReceipt,
 }: TransactionsViewProps) {
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<'all' | TransactionType>('all');
@@ -221,7 +223,17 @@ export function TransactionsView({
             Track income and expenses across Cash, Bank transfer, and Card.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenScanReceipt && (
+            <button
+              type="button"
+              onClick={onOpenScanReceipt}
+              className="min-h-[42px] px-4 rounded-xl bg-surface border border-line hover:border-emerald-brand text-sm font-medium text-ink inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <ScanLine className="w-4 h-4 text-emerald-brand" />
+              <span>Scan receipt</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => openNew('income')}
@@ -297,10 +309,10 @@ export function TransactionsView({
         <span className="text-ink-secondary tabular-nums">
           {filtered.length} transactions
         </span>
-        <span className="text-emerald-text font-medium tabular-nums">
+        <span className="text-emerald-text font-semibold tabular-nums">
           Income +{formatMoney(totalIn, currency)}
         </span>
-        <span className="text-ink font-medium tabular-nums">
+        <span className="text-crimson-text font-semibold tabular-nums">
           Expenses -{formatMoney(totalOut, currency)}
         </span>
       </div>
@@ -335,63 +347,81 @@ export function TransactionsView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
-                {filtered.map((tx) => (
-                  <tr key={tx.id} className="hover:bg-canvas/50 transition-colors">
-                    <td className="py-3 px-4 text-sm text-ink-secondary tabular-nums whitespace-nowrap">
-                      {formatShortDate(tx.date)}
-                    </td>
-                    <td className="py-3 px-4">
-                      <p className="text-sm font-medium text-ink">{tx.description}</p>
-                      <p className="sm:hidden text-xs text-ink-muted">
-                        {tx.category} · {tx.paymentMethod}
-                      </p>
-                      {tx.type === 'income' && (() => {
-                        if (tx.skipAllocation) {
-                          const targetLabel =
-                            tx.targetAccount === 'savings'
-                              ? 'Savings'
-                              : tx.targetAccount === 'emergency'
-                                ? 'Emergency funds'
-                                : 'Personal spending';
-                          return (
-                            <p className="mt-0.5 text-[11px] text-ink-muted">
-                              No split · 100% to {targetLabel}
-                            </p>
-                          );
-                        }
-                        const split = computeAllocationSplitForTransaction(tx, budget);
-                        const label = hasCustomTransactionSplit(tx) ? 'Custom split' : 'Split';
-                        return (
-                          <p className="mt-0.5 text-[11px] text-ink-muted tabular-nums">
-                            {label}: Savings {formatMoney(split.savings, currency)} · Personal {formatMoney(split.personal, currency)} · Emergency {formatMoney(split.emergency, currency)}
-                          </p>
-                        );
-                      })()}
-                      {tx.type === 'expense' && (
-                        <p className="mt-0.5 text-[11px] text-ink-muted">
-                          Debited from{' '}
-                          {tx.debitAccount === 'savings'
-                            ? 'Savings'
-                            : tx.debitAccount === 'emergency'
-                              ? 'Emergency funds'
-                              : 'Personal spending'}
-                        </p>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-sm text-ink-secondary hidden sm:table-cell whitespace-nowrap">
-                      {tx.category}
-                    </td>
-                    <td className="py-3 px-4 text-sm text-ink-muted hidden md:table-cell whitespace-nowrap">
-                      {tx.paymentMethod}
-                    </td>
-                    <td
-                      className={`py-3 px-4 text-sm font-semibold text-right tabular-nums whitespace-nowrap ${
-                        tx.type === 'income' ? 'text-emerald-brand' : 'text-ink'
+                {filtered.map((tx) => {
+                  const isIncome = tx.type === 'income';
+                  return (
+                    <tr
+                      key={tx.id}
+                      className={`border-l-4 transition-colors ${
+                        isIncome
+                          ? 'border-l-emerald-brand bg-emerald-soft/45 hover:bg-emerald-soft/75'
+                          : 'border-l-crimson-brand bg-crimson-soft/35 hover:bg-crimson-soft/65'
                       }`}
                     >
-                      {tx.type === 'income' ? '+' : '-'}{formatMoney(tx.amount, currency)}
-                    </td>
-                    <td className="py-2 px-4 text-right whitespace-nowrap">
+                      <td className="py-3 px-4 text-sm text-ink-secondary tabular-nums whitespace-nowrap">
+                        {formatShortDate(tx.date)}
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-medium text-ink">{tx.description}</p>
+                          <span
+                            className={`text-[10px] font-semibold uppercase tracking-wide ${
+                              isIncome ? 'text-emerald-text' : 'text-crimson-text'
+                            }`}
+                          >
+                            {isIncome ? 'Income' : 'Expense'}
+                          </span>
+                        </div>
+                        <p className="sm:hidden text-xs text-ink-muted">
+                          {tx.category} · {tx.paymentMethod}
+                        </p>
+                        {tx.type === 'income' && (() => {
+                          if (tx.skipAllocation) {
+                            const targetLabel =
+                              tx.targetAccount === 'savings'
+                                ? 'Savings'
+                                : tx.targetAccount === 'emergency'
+                                  ? 'Emergency funds'
+                                  : 'Personal spending';
+                            return (
+                              <p className="mt-0.5 text-[11px] text-ink-muted">
+                                No split · 100% to {targetLabel}
+                              </p>
+                            );
+                          }
+                          const split = computeAllocationSplitForTransaction(tx, budget);
+                          const label = hasCustomTransactionSplit(tx) ? 'Custom split' : 'Split';
+                          return (
+                            <p className="mt-0.5 text-[11px] text-ink-muted tabular-nums">
+                              {label}: Savings {formatMoney(split.savings, currency)} · Personal {formatMoney(split.personal, currency)} · Emergency {formatMoney(split.emergency, currency)}
+                            </p>
+                          );
+                        })()}
+                        {tx.type === 'expense' && (
+                          <p className="mt-0.5 text-[11px] text-ink-muted">
+                            Debited from{' '}
+                            {tx.debitAccount === 'savings'
+                              ? 'Savings'
+                              : tx.debitAccount === 'emergency'
+                                ? 'Emergency funds'
+                                : 'Personal spending'}
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-sm text-ink-secondary hidden sm:table-cell whitespace-nowrap">
+                        {tx.category}
+                      </td>
+                      <td className="py-3 px-4 text-sm text-ink-muted hidden md:table-cell whitespace-nowrap">
+                        {tx.paymentMethod}
+                      </td>
+                      <td
+                        className={`py-3 px-4 text-sm font-bold text-right tabular-nums whitespace-nowrap ${
+                          isIncome ? 'text-emerald-text' : 'text-crimson-text'
+                        }`}
+                      >
+                        {isIncome ? '+' : '-'}{formatMoney(tx.amount, currency)}
+                      </td>
+                      <td className="py-2 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
                         <button
                           type="button"
@@ -412,7 +442,8 @@ export function TransactionsView({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

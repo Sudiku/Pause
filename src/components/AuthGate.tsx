@@ -102,7 +102,7 @@ export function AuthGate() {
               <div>
                 <p className="text-base font-semibold">Personalised AI Financial Coach</p>
                 <p className="mt-0.5 text-sm text-slate-300">
-                  Ask the AI coach questions based strictly on your own transactions, goals, and subscriptions.
+                  Ask questions based strictly on your own transactions, goals, and subscriptions, with Google Gemini as backup.
                 </p>
               </div>
             </li>

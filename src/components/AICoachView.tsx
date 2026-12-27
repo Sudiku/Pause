@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
 import {
   Send,
   Loader2,
@@ -10,38 +10,77 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   X,
+  Mic,
+  Square,
+  FileSpreadsheet,
+  AudioLines,
+  Volume2,
 } from 'lucide-react';
-import type { ChatMessage, CoachChatThread, FinancialSnapshotPayload } from '../../shared/types.ts';
-import { postApi } from '../utils/api.ts';
-import { toCoachHistory } from '../../shared/coach.ts';
-import { formatMoney } from '../../shared/finance.ts';
+import type {
+  ChatMessage,
+  CoachAction,
+  CoachChatThread,
+  DebitAccount,
+  FinancialSnapshotPayload,
+} from '../types.ts';
+import { formatMoney } from '../utils/finance.ts';
+import {
+  shouldAutoApplyCoachAction,
+  streamCoachReply,
+} from '../utils/coachStream.ts';
 import {
   deleteCoachChatCloud,
   loadCoachChatsCloud,
   upsertCoachChatCloud,
 } from '../utils/firestoreSync.ts';
+import { CoachActionCards } from './CoachActionCards.tsx';
+import { parseSpreadsheetFile } from '../utils/spreadsheetImport.ts';
+import {
+  startLiveDictation,
+  transcribeLongAudioFile,
+  type LiveDictationSession,
+} from '../utils/voiceRecorder.ts';
+import {
+  BULBUL_LANGUAGES,
+  BULBUL_SPEAKERS,
+  getSavedBulbulPrefs,
+  saveBulbulPrefs,
+  speakWithBulbul,
+  stopBulbulPlayback,
+  type BulbulLanguageCode,
+  type BulbulSpeakerId,
+} from '../utils/tts.ts';
 
 interface AICoachViewProps {
   userId: string;
   snapshot: FinancialSnapshotPayload;
   prefillPrompt?: string | null;
   onClearPrefill?: () => void;
+  initialChatId?: string | null;
+  onClearInitialChatId?: () => void;
+  onExecuteAction?: (action: CoachAction) => CoachAction | null;
+  onUndoAction?: (action: CoachAction) => boolean;
+  onSwitchTxAccount?: (action: CoachAction, account: DebitAccount) => CoachAction | null;
+  onSwitchIncomeMode?: (action: CoachAction, mode: 'split' | DebitAccount) => CoachAction | null;
 }
 
 const SUGGESTED_QUESTIONS = [
+  'Log a Rs 50 lunch',
   'How can I save more money?',
   'Where am I spending the most?',
   'Can I afford a big purchase right now?',
   'How can I reach my savings goal faster?',
-  'Analyse my spending habits.',
   'Give me a financial plan for the next 30 days.',
 ];
 
 function createWelcomeMessage(snapshot: FinancialSnapshotPayload): ChatMessage {
+  const personal = snapshot.personalBalance ?? snapshot.totalBalance;
+  const savings = snapshot.savingsBalance ?? 0;
+  const emergency = snapshot.emergencyBalance ?? 0;
   return {
     id: 'welcome',
     role: 'assistant',
-    text: `Hi! I have your current PAUSE summary in front of me (**${formatMoney(snapshot.totalBalance, snapshot.currency)}** available balance, **${formatMoney(snapshot.dailyAllowance, snapshot.currency)}** daily allowance, **${snapshot.monthlySavingsRate}%** savings rate).\n\nAsk me anything about your spending, goals, or a purchase you're considering.`,
+    text: `Hi! I have your live **PAUSE** balances in front of me (**${formatMoney(personal, snapshot.currency)}** Personal spending, **${formatMoney(savings, snapshot.currency)}** Savings, **${formatMoney(emergency, snapshot.currency)}** Emergency fund, and **${formatMoney(snapshot.dailyAllowance, snapshot.currency)}** daily allowance).\n\nTell me something like **"Log a 50 rupee lunch"** and I'll record it right away and ask which account to debit from — or ask any question about your spending and goals.`,
     timestamp: Date.now(),
   };
 }
@@ -189,6 +228,12 @@ export function AICoachView({
   snapshot,
   prefillPrompt,
   onClearPrefill,
+  initialChatId,
+  onClearInitialChatId,
+  onExecuteAction,
+  onUndoAction,
+  onSwitchTxAccount,
+  onSwitchIncomeMode,
 }: AICoachViewProps) {
   const [chats, setChats] = useState<CoachChatThread[]>([]);
   const [chatsLoading, setChatsLoading] = useState(true);
@@ -219,14 +264,28 @@ export function AICoachView({
 
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [streamPhase, setStreamPhase] = useState<'thinking' | 'writing'>('writing');
+  const [streamingText, setStreamingText] = useState('');
+  const [streamingActions, setStreamingActions] = useState<CoachAction[]>([]);
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [uploadingFile, setUploadingFile] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [ttsLang, setTtsLang] = useState<BulbulLanguageCode>(() => getSavedBulbulPrefs().languageCode);
+  const [ttsSpeaker, setTtsSpeaker] = useState<BulbulSpeakerId>(() => getSavedBulbulPrefs().speaker);
+  const [ttsLoadingId, setTtsLoadingId] = useState<string | null>(null);
+  const [ttsPlayingId, setTtsPlayingId] = useState<string | null>(null);
+
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const prefillHandledRef = useRef<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const dictationRef = useRef<LiveDictationSession | null>(null);
 
   const activeChat = activeChatId ? chats.find((c) => c.id === activeChatId) ?? null : null;
   const visibleMessages = activeChat ? activeChat.messages : draftMessages;
 
-  // Load saved chat threads privately for the signed-in user
   useEffect(() => {
     let cancelled = false;
     async function load() {
@@ -248,8 +307,24 @@ export function AICoachView({
   }, [userId]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [visibleMessages.length, loading, activeChatId]);
+    if (!initialChatId || chatsLoading) return;
+    if (chats.some((c) => c.id === initialChatId)) {
+      setActiveChatId(initialChatId);
+    }
+    onClearInitialChatId?.();
+  }, [initialChatId, chats, chatsLoading, onClearInitialChatId]);
+
+  useEffect(() => {
+    return () => {
+      dictationRef.current?.abort();
+      dictationRef.current = null;
+      stopBulbulPlayback();
+    };
+  }, []);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: streamingText ? 'auto' : 'smooth' });
+  }, [visibleMessages.length, loading, streamingText, activeChatId]);
 
   useEffect(() => {
     if (!prefillPrompt || prefillHandledRef.current === prefillPrompt) return;
@@ -263,7 +338,7 @@ export function AICoachView({
   }, [prefillPrompt, chatsLoading]);
 
   function handleNewChat() {
-    if (loading) return;
+    if (loading || transcribing) return;
     setError(null);
     setActiveChatId(null);
     setDraftMessages([createWelcomeMessage(snapshot)]);
@@ -271,7 +346,7 @@ export function AICoachView({
   }
 
   function handleSelectChat(chatId: string) {
-    if (loading) return;
+    if (loading || transcribing) return;
     setError(null);
     setActiveChatId(chatId);
     setMobileChatsOpen(false);
@@ -286,13 +361,213 @@ export function AICoachView({
     void deleteCoachChatCloud(userId, chatId).catch(() => {});
   }
 
+  function persistUpdatedAction(messageId: string, updated: CoachAction) {
+    if (!activeChatId) return;
+    let updatedThread: CoachChatThread | null = null;
+    setChats((prev) =>
+      prev.map((chat) => {
+        if (chat.id !== activeChatId) return chat;
+        const nextChat: CoachChatThread = {
+          ...chat,
+          messages: chat.messages.map((m) =>
+            m.id === messageId && m.actions
+              ? {
+                  ...m,
+                  actions: m.actions.map((a) => (a.id === updated.id ? updated : a)),
+                }
+              : m
+          ),
+        };
+        updatedThread = nextChat;
+        return nextChat;
+      })
+    );
+
+    if (updatedThread) {
+      void upsertCoachChatCloud(userId, updatedThread, false).catch(() => {});
+    }
+  }
+
+  async function toggleVoiceRecording() {
+    if (loading || (transcribing && !recording)) return;
+
+    if (recording) {
+      const session = dictationRef.current;
+      dictationRef.current = null;
+      setRecording(false);
+      if (session) {
+        setTranscribing(true);
+        try {
+          await session.stop();
+        } finally {
+          setTranscribing(false);
+        }
+      }
+      return;
+    }
+
+    setError(null);
+    try {
+      const session = await startLiveDictation({
+        languageCode: ttsLang === 'en-IN' ? 'auto' : ttsLang,
+        onChunkTranscript: (chunk) => {
+          setInput((prev) => (prev.trim() ? `${prev.trim()} ${chunk}` : chunk).slice(0, 800));
+        },
+        onChunkPending: setTranscribing,
+        onError: (msg) => setError(msg),
+      });
+      dictationRef.current = session;
+      setRecording(true);
+    } catch (err) {
+      dictationRef.current = null;
+      setRecording(false);
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Microphone permission was denied or no microphone was found.'
+      );
+    }
+  }
+
+  async function handleLongAudioUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || loading || transcribing || recording) return;
+
+    setError(null);
+    setTranscribing(true);
+    try {
+      const res = await transcribeLongAudioFile(file, ttsLang === 'en-IN' ? 'auto' : ttsLang);
+      setInput((prev) =>
+        (prev.trim() ? `${prev.trim()} ${res.transcript}` : res.transcript).slice(0, 800)
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to transcribe audio recording.');
+    } finally {
+      setTranscribing(false);
+    }
+  }
+
+  async function handleToggleListen(messageId: string, text: string) {
+    if (ttsPlayingId === messageId) {
+      stopBulbulPlayback();
+      setTtsPlayingId(null);
+      return;
+    }
+    setError(null);
+    setTtsLoadingId(messageId);
+    try {
+      await speakWithBulbul({
+        text,
+        languageCode: ttsLang,
+        speaker: ttsSpeaker,
+        onStopOrEnd: () => {
+          setTtsPlayingId((curr) => (curr === messageId ? null : curr));
+        },
+      });
+      setTtsPlayingId(messageId);
+    } catch (err) {
+      setTtsPlayingId(null);
+      setError(err instanceof Error ? err.message : 'Unable to play Sarvam Bulbul voice.');
+    } finally {
+      setTtsLoadingId((curr) => (curr === messageId ? null : curr));
+    }
+  }
+
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || loading || transcribing || uploadingFile) return;
+
+    setError(null);
+    setUploadingFile(true);
+    try {
+      const parsed = await parseSpreadsheetFile(file, snapshot.currency);
+      const now = Date.now();
+      const threadId =
+        activeChatId ?? `chat-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const isNewThread = !activeChatId;
+      const existingThread = activeChatId ? chats.find((c) => c.id === activeChatId) ?? null : null;
+      const priorMessages = visibleMessages;
+      const incomeItems = parsed.items.filter((i) => i.type === 'income');
+      const expenseItems = parsed.items.filter((i) => i.type === 'expense');
+      const totalIncome = incomeItems.reduce((s, i) => s + i.amount, 0);
+      const totalExpense = expenseItems.reduce((s, i) => s + i.amount, 0);
+
+      const userMsg: ChatMessage = {
+        id: `u-${now.toString(36)}`,
+        role: 'user',
+        text: `Uploaded ${parsed.fileName}`,
+        timestamp: now,
+      };
+
+      const summaryParts = [
+        `I found **${parsed.items.length}** ${parsed.items.length === 1 ? 'transaction' : 'transactions'} in **${parsed.fileName}**`,
+      ];
+      const totals: string[] = [];
+      if (incomeItems.length > 0) {
+        totals.push(`${incomeItems.length} income (+${formatMoney(totalIncome, snapshot.currency)})`);
+      }
+      if (expenseItems.length > 0) {
+        totals.push(`${expenseItems.length} expense (-${formatMoney(totalExpense, snapshot.currency)})`);
+      }
+      if (totals.length > 0) {
+        summaryParts.push(`(${totals.join(', ')})`);
+      }
+
+      const notes: string[] = [];
+      if (parsed.truncated) {
+        notes.push('Only the first 60 rows were loaded so everything stays fast and safe.');
+      }
+      if (parsed.source === 'local') {
+        notes.push('Parsed directly in your browser.');
+      }
+
+      const importAction: CoachAction = {
+        id: `imp-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'import_transactions',
+        label: `Import ${parsed.items.length} transactions from ${parsed.fileName}`,
+        fileName: parsed.fileName,
+        items: parsed.items,
+        status: 'pending',
+      };
+
+      const assistantMsg: ChatMessage = {
+        id: `a-${(now + 1).toString(36)}`,
+        role: 'assistant',
+        text: `${summaryParts.join(' ')}.${notes.length ? `\n\n${notes.join(' ')}` : ''}\n\nReview the green income and red expense rows below, pick which account to debit expenses from, and tap **Import to Ledger**.`,
+        timestamp: now + 1,
+        actions: [importAction],
+      };
+
+      const nextMessages = [...priorMessages, userMsg, assistantMsg];
+      const nextThread: CoachChatThread = {
+        id: threadId,
+        title:
+          existingThread?.title && existingThread.title !== 'New chat'
+            ? existingThread.title
+            : makeTitleFromPrompt(`Import ${parsed.fileName}`),
+        messages: nextMessages,
+        updatedAt: now + 1,
+      };
+
+      setActiveChatId(threadId);
+      setChats((prev) => [nextThread, ...prev.filter((c) => c.id !== threadId)]);
+      void upsertCoachChatCloud(userId, nextThread, isNewThread).catch(() => {});
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not read that spreadsheet.');
+    } finally {
+      setUploadingFile(false);
+    }
+  }
+
   async function sendMessage(
     text: string,
     targetChatId: string | null = activeChatId,
     baseMessages: ChatMessage[] = visibleMessages
   ) {
     const trimmed = text.trim();
-    if (!trimmed || loading) return;
+    if (!trimmed || loading || transcribing) return;
 
     const now = Date.now();
     const userMsg: ChatMessage = {
@@ -303,7 +578,8 @@ export function AICoachView({
     };
 
     const isNewThread = !targetChatId;
-    const threadId = targetChatId ?? `chat-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const threadId =
+      targetChatId ?? `chat-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const existingThread = targetChatId ? chats.find((c) => c.id === targetChatId) ?? null : null;
     const priorPersisted = baseMessages.filter((m) => m.id !== 'welcome');
     const threadTitle =
@@ -323,25 +599,39 @@ export function AICoachView({
     setChats((prev) => [optimisticThread, ...prev.filter((c) => c.id !== threadId)]);
     setInput('');
     setError(null);
+    setStreamingText('');
+    setStreamingActions([]);
+    setStreamPhase('writing');
     setLoading(true);
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 60000);
+
     try {
-      const data = await postApi<{ reply?: unknown }>('/api/coach', {
+      const result = await streamCoachReply({
         snapshot,
         message: trimmed,
-        history: toCoachHistory(priorPersisted),
+        history: priorPersisted,
+        signal: controller.signal,
+        onStatus: setStreamPhase,
+        onDelta: setStreamingText,
+        onActions: setStreamingActions,
       });
 
-      const replyText = String(data.reply ?? '').trim();
-      if (!replyText) {
-        throw new Error('No reply received from the AI Coach. Please try again.');
-      }
+      const processedActions = result.actions.map((act) => {
+        if (shouldAutoApplyCoachAction(act) && onExecuteAction) {
+          const applied = onExecuteAction(act);
+          if (applied) return applied;
+        }
+        return act;
+      });
 
       const assistantMsg: ChatMessage = {
         id: `a-${Date.now().toString(36)}`,
         role: 'assistant',
-        text: replyText,
+        text: result.reply,
         timestamp: Date.now(),
+        ...(processedActions.length > 0 ? { actions: processedActions } : {}),
       };
 
       const completedThread: CoachChatThread = {
@@ -351,13 +641,21 @@ export function AICoachView({
         updatedAt: Date.now(),
       };
 
+      setStreamingText('');
+      setStreamingActions([]);
       setChats((prev) => [completedThread, ...prev.filter((c) => c.id !== threadId)]);
       void upsertCoachChatCloud(userId, completedThread, isNewThread).catch(() => {});
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reach AI Coach right now.');
-      // Still save the user's message so the conversation isn't lost if they switch chats
+      setStreamingText('');
+      setStreamingActions([]);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setError('The AI Coach took too long to respond. Please try again.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to reach AI Coach right now.');
+      }
       void upsertCoachChatCloud(userId, optimisticThread, isNewThread).catch(() => {});
     } finally {
+      window.clearTimeout(timeoutId);
       setLoading(false);
     }
   }
@@ -374,7 +672,7 @@ export function AICoachView({
           <button
             type="button"
             onClick={handleNewChat}
-            disabled={loading}
+            disabled={loading || transcribing}
             className="flex-1 min-h-[40px] px-3 rounded-xl bg-emerald-brand hover:bg-emerald-hover disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -467,7 +765,7 @@ export function AICoachView({
             AI Financial Coach
           </h1>
           <p className="text-sm text-ink-secondary">
-            Powered by Sarvam AI, with Google Gemini as backup. It sees your amounts, dates and categories, plus anything you type here.
+            Log or edit transactions right in chat and pick which account to debit from.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -484,7 +782,6 @@ export function AICoachView({
 
       {/* Main split panel: Chat History Sidebar + Active Conversation */}
       <div className="flex-1 min-h-0 flex gap-4 overflow-hidden">
-        {/* Desktop Chats Sidebar */}
         {!sidebarCollapsed && (
           <aside
             aria-label="Coach conversations"
@@ -497,7 +794,7 @@ export function AICoachView({
         {/* Active Chat container */}
         <div className="flex-1 min-w-0 rounded-2xl bg-surface border border-line flex flex-col overflow-hidden">
           {/* Active thread header */}
-          <div className="px-4 py-2.5 border-b border-line bg-canvas/40 flex items-center justify-between gap-3 shrink-0">
+          <div className="px-4 py-2.5 border-b border-line bg-canvas/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               {sidebarCollapsed && (
                 <button
@@ -516,16 +813,58 @@ export function AICoachView({
                 {activeChat ? activeChat.title : 'New conversation'}
               </span>
             </div>
-            {activeChat && (
-              <button
-                type="button"
-                onClick={handleNewChat}
-                disabled={loading}
-                className="text-xs font-medium text-emerald-brand hover:text-emerald-hover whitespace-nowrap cursor-pointer disabled:opacity-50"
-              >
-                + New chat
-              </button>
-            )}
+            <div className="flex items-center gap-2.5 shrink-0">
+              <div className="flex flex-col items-end gap-0.5">
+                <div className="flex items-center gap-1.5" title="Sarvam Bulbul voice & language">
+                  <Volume2 className="w-3.5 h-3.5 text-emerald-brand shrink-0" />
+                  <select
+                    aria-label="Bulbul voice language"
+                    value={ttsLang}
+                    onChange={(e) => {
+                      const next = e.target.value as BulbulLanguageCode;
+                      setTtsLang(next);
+                      saveBulbulPrefs(next, ttsSpeaker);
+                    }}
+                    className="min-h-[28px] px-2 rounded-lg bg-surface border border-line text-[11px] font-medium text-ink focus:border-emerald-brand"
+                  >
+                    {BULBUL_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Bulbul voice speaker"
+                    value={ttsSpeaker}
+                    onChange={(e) => {
+                      const next = e.target.value as BulbulSpeakerId;
+                      setTtsSpeaker(next);
+                      saveBulbulPrefs(ttsLang, next);
+                    }}
+                    className="hidden sm:inline-block min-h-[28px] px-2 rounded-lg bg-surface border border-line text-[11px] font-medium text-ink focus:border-emerald-brand"
+                  >
+                    {BULBUL_SPEAKERS.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <span className="text-[10px] text-ink-muted leading-none">
+                  Bulbul · Sarvam TTS
+                </span>
+              </div>
+              {activeChat && (
+                <button
+                  type="button"
+                  onClick={handleNewChat}
+                  disabled={loading || transcribing}
+                  className="text-xs font-medium text-emerald-brand hover:text-emerald-hover whitespace-nowrap cursor-pointer disabled:opacity-50"
+                >
+                  + New chat
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Messages */}
@@ -544,11 +883,66 @@ export function AICoachView({
                 >
                   {m.role === 'assistant' ? (
                     <>
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-text mb-1.5">
-                        <Sparkles className="w-3 h-3" />
-                        PAUSE Coach
-                      </span>
+                      <div className="flex items-start justify-between gap-3 mb-1.5">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-text pt-0.5">
+                          <Sparkles className="w-3 h-3" />
+                          PAUSE Coach
+                        </span>
+                        <div className="flex flex-col items-end gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleListen(m.id, m.text)}
+                            disabled={ttsLoadingId !== null && ttsLoadingId !== m.id}
+                            aria-label={ttsPlayingId === m.id ? 'Stop reading aloud' : 'Read aloud with Sarvam Bulbul'}
+                            title="Listen with Sarvam Bulbul"
+                            className="min-h-[26px] px-2 rounded-lg border border-line bg-surface hover:border-emerald-brand text-[11px] font-medium text-ink-secondary hover:text-ink inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {ttsLoadingId === m.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin text-emerald-brand" />
+                            ) : ttsPlayingId === m.id ? (
+                              <Square className="w-2.5 h-2.5 fill-current text-crimson-brand" />
+                            ) : (
+                              <Volume2 className="w-3 h-3 text-emerald-brand" />
+                            )}
+                            <span>{ttsPlayingId === m.id ? 'Stop' : 'Listen'}</span>
+                          </button>
+                          <span className="text-[9px] text-ink-muted leading-none">
+                            Bulbul · Sarvam TTS
+                          </span>
+                        </div>
+                      </div>
                       <FormattedMessage text={m.text} />
+                      {m.actions && (
+                        <CoachActionCards
+                          messageId={m.id}
+                          actions={m.actions}
+                          interactive
+                          currency={snapshot.currency}
+                          onConfirmAction={(msgId, act) => {
+                            if (!onExecuteAction) return;
+                            const applied = onExecuteAction(act);
+                            if (applied) persistUpdatedAction(msgId, applied);
+                          }}
+                          onDismissAction={(msgId, act) => {
+                            persistUpdatedAction(msgId, { ...act, status: 'dismissed' });
+                          }}
+                          onUndoAction={(msgId, act) => {
+                            if (onUndoAction?.(act)) {
+                              persistUpdatedAction(msgId, { ...act, status: 'undone' });
+                            }
+                          }}
+                          onSwitchDebitAccount={(msgId, act, nextAccount) => {
+                            if (!onSwitchTxAccount) return;
+                            const updated = onSwitchTxAccount(act, nextAccount);
+                            if (updated) persistUpdatedAction(msgId, updated);
+                          }}
+                          onSwitchIncomeMode={(msgId, act, mode) => {
+                            if (!onSwitchIncomeMode) return;
+                            const updated = onSwitchIncomeMode(act, mode);
+                            if (updated) persistUpdatedAction(msgId, updated);
+                          }}
+                        />
+                      )}
                     </>
                   ) : (
                     <p>{m.text}</p>
@@ -557,11 +951,37 @@ export function AICoachView({
               </div>
             ))}
 
-            {loading && (
+            {loading && (streamingText || streamingActions.length > 0) && (
+              <div className="flex justify-start">
+                <div className="max-w-[90%] sm:max-w-[82%] rounded-2xl px-4 py-3 text-sm leading-relaxed bg-canvas text-ink border border-line">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-text mb-1.5">
+                    <Sparkles className="w-3 h-3" />
+                    PAUSE Coach
+                  </span>
+                  {streamingText && <FormattedMessage text={streamingText} />}
+                  <CoachActionCards
+                    messageId="streaming"
+                    actions={streamingActions}
+                    interactive={false}
+                    currency={snapshot.currency}
+                    onConfirmAction={() => {}}
+                    onDismissAction={() => {}}
+                    onUndoAction={() => {}}
+                    onSwitchDebitAccount={() => {}}
+                  />
+                </div>
+              </div>
+            )}
+
+            {loading && !streamingText && streamingActions.length === 0 && (
               <div className="flex justify-start">
                 <div className="rounded-2xl px-4 py-3 bg-canvas border border-line inline-flex items-center gap-2 text-sm text-ink-secondary">
                   <Loader2 className="w-4 h-4 animate-spin text-emerald-brand" />
-                  <span>Analysing your numbers...</span>
+                  <span>
+                    {streamPhase === 'thinking'
+                      ? 'Thinking through your numbers...'
+                      : 'Analysing your numbers...'}
+                  </span>
                 </div>
               </div>
             )}
@@ -584,7 +1004,7 @@ export function AICoachView({
                 <button
                   key={q}
                   type="button"
-                  disabled={loading}
+                  disabled={loading || transcribing}
                   onClick={() => void sendMessage(q)}
                   className="min-h-[34px] px-3 rounded-lg bg-surface border border-line hover:border-emerald-brand text-xs text-ink-secondary hover:text-ink transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
                 >
@@ -596,18 +1016,103 @@ export function AICoachView({
 
           {/* Input bar */}
           <div className="border-t border-line bg-surface px-3 pt-3 pb-2.5 sm:px-4 sm:pt-4 sm:pb-3 space-y-2">
-            <form onSubmit={handleSubmit} className="flex items-center gap-2">
+            <form onSubmit={handleSubmit} className="flex items-start gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                onChange={(e) => void handleFileUpload(e)}
+                className="hidden"
+                aria-label="Upload Excel or CSV spreadsheet"
+              />
+              <input
+                ref={audioInputRef}
+                type="file"
+                accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.aac,.flac"
+                onChange={(e) => void handleLongAudioUpload(e)}
+                className="hidden"
+                aria-label="Upload audio recording for Sarvam Dictate"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={loading || transcribing || uploadingFile || recording}
+                aria-label="Upload Excel or CSV transactions"
+                title="Upload Excel (.xlsx, .xls) or CSV to import into Ledger"
+                className="min-h-[46px] min-w-[44px] px-2.5 rounded-xl border bg-canvas border-line hover:border-emerald-brand text-ink-secondary hover:text-ink inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                {uploadingFile ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-brand" />
+                ) : (
+                  <FileSpreadsheet className="w-4 h-4" />
+                )}
+              </button>
+              <div className="flex flex-col items-center gap-1 shrink-0">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => audioInputRef.current?.click()}
+                    disabled={loading || transcribing || uploadingFile || recording}
+                    aria-label="Transcribe long audio recording"
+                    title="Upload a long audio recording (Sarvam Dictate)"
+                    className="hidden sm:inline-flex min-h-[46px] min-w-[44px] px-2.5 rounded-xl border bg-canvas border-line hover:border-emerald-brand text-ink-secondary hover:text-ink items-center justify-center transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <AudioLines className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void toggleVoiceRecording()}
+                    disabled={loading || uploadingFile || (transcribing && !recording)}
+                    aria-label={
+                      recording
+                        ? 'Stop live dictation'
+                        : transcribing
+                          ? 'Transcribing voice'
+                          : 'Live dictate with Sarvam'
+                    }
+                    title={
+                      recording
+                        ? 'Tap to finish live dictation'
+                        : 'Live Dictate (Sarvam speech to clean text)'
+                    }
+                    className={`min-h-[46px] min-w-[46px] px-3 rounded-xl border inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${
+                      recording
+                        ? 'bg-crimson-brand border-crimson-brand text-white animate-pulse'
+                        : 'bg-canvas border-line hover:border-emerald-brand text-ink-secondary hover:text-ink'
+                    }`}
+                  >
+                    {transcribing && !recording ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-emerald-brand" />
+                    ) : recording ? (
+                      <Square className="w-4 h-4 fill-current" />
+                    ) : (
+                      <Mic className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+                <span className="text-[10px] text-ink-muted leading-none">
+                  Dictate · Sarvam STT
+                </span>
+              </div>
               <input
                 type="text"
                 maxLength={800}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Ask about your budget, savings goals, or a purchase..."
+                placeholder={
+                  uploadingFile
+                    ? 'Reading spreadsheet...'
+                    : recording
+                      ? 'Live Dictate listening — speak naturally...'
+                      : transcribing
+                        ? 'Finalizing Sarvam Dictate text...'
+                        : 'Try "Log a 50 rupee lunch", dictate, or upload Excel/audio...'
+                }
                 className="flex-1 min-h-[46px] px-4 rounded-xl bg-canvas border border-line text-sm text-ink placeholder:text-ink-muted focus:border-emerald-brand"
               />
               <button
                 type="submit"
-                disabled={loading || !input.trim()}
+                disabled={loading || transcribing || uploadingFile || recording || !input.trim()}
                 aria-label="Send message"
                 className="min-h-[46px] min-w-[46px] px-4 rounded-xl bg-emerald-brand hover:bg-emerald-hover disabled:opacity-50 text-white inline-flex items-center justify-center gap-1.5 text-sm font-medium transition-colors cursor-pointer"
               >
@@ -615,9 +1120,14 @@ export function AICoachView({
                 <span className="hidden sm:inline">Send</span>
               </button>
             </form>
-            <p className="text-[11px] text-ink-muted text-center">
-              AI financial coach can make mistakes.
-            </p>
+            <div className="space-y-0.5 text-center">
+              <p className="text-[11px] text-ink-muted">
+                Expenses log right away to Personal spending — tap Savings, Personal, or Emergency anytime to switch, or Undo.
+              </p>
+              <p className="text-[11px] text-ink-muted/90 font-medium">
+                AI Financial Coach can make mistakes. Always verify numbers and make financial decisions yourself.
+              </p>
+            </div>
           </div>
         </div>
       </div>
