@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts';
 import { Plus, Trash2, AlertTriangle } from 'lucide-react';
+import { getUiCopy } from '../../shared/i18n.ts';
+import type { AppLanguageCode } from '../../shared/languages.ts';
 import type { BudgetPlan, CurrencyCode, IncomeSource } from '../types.ts';
 import {
   computeAllocationSplitForTransaction,
@@ -16,6 +18,7 @@ interface BudgetPlannerViewProps {
   finances: ComputedFinances;
   currency: CurrencyCode;
   onChangeBudget: (next: BudgetPlan) => void;
+  language?: AppLanguageCode;
 }
 
 const BUCKET_COLORS = {
@@ -29,6 +32,7 @@ export function BudgetPlannerView({
   finances,
   currency,
   onChangeBudget,
+  language = 'en-IN',
 }: BudgetPlannerViewProps) {
   const [newSourceName, setNewSourceName] = useState('');
   const [newSourceAmount, setNewSourceAmount] = useState('');
@@ -113,9 +117,11 @@ export function BudgetPlannerView({
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="font-display text-2xl font-bold text-ink tracking-tight">Budget Planner</h1>
+        <h1 className="font-display text-2xl font-bold text-ink tracking-tight">
+          {getUiCopy(language).pages.budget.title}
+        </h1>
         <p className="text-sm text-ink-secondary">
-          Enter your balances and split all monthly and logged income across savings, personal spending, and emergency funds.
+          {getUiCopy(language).pages.budget.subtitle}
         </p>
       </div>
 
@@ -127,7 +133,7 @@ export function BudgetPlannerView({
             Keep your spending account and savings account separate by entering existing balances for each.
           </p>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div>
             <label htmlFor="bp-starting-balance" className="block text-xs font-medium text-ink-secondary mb-1.5">
               Past available balance ({currency})
@@ -170,6 +176,28 @@ export function BudgetPlannerView({
             />
             <p className="mt-1 text-xs text-ink-muted tabular-nums">
               Separate savings account · Live: {formatMoney(finances.savingsBalance, currency)}
+            </p>
+          </div>
+          <div>
+            <label htmlFor="bp-starting-emergency" className="block text-xs font-medium text-ink-secondary mb-1.5">
+              Past emergency fund ({currency})
+            </label>
+            <input
+              id="bp-starting-emergency"
+              type="number"
+              inputMode="decimal"
+              min="0"
+              step="any"
+              value={(budget.startingEmergency ?? 0) === 0 ? '' : budget.startingEmergency}
+              onChange={(e) => {
+                const v = e.target.value === '' ? 0 : Number(e.target.value);
+                if (Number.isFinite(v)) onChangeBudget({ ...budget, startingEmergency: Math.max(0, v) });
+              }}
+              placeholder="0"
+              className="w-full min-h-[44px] px-3.5 rounded-xl bg-canvas border border-line text-sm font-medium text-ink tabular-nums"
+            />
+            <p className="mt-1 text-xs text-ink-muted tabular-nums">
+              Emergency safety net · Live: {formatMoney(finances.emergencyBalance, currency)}
             </p>
           </div>
           <div>

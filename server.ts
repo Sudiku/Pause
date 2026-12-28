@@ -7,18 +7,35 @@ import { fileURLToPath } from "url";
 import { SarvamAIClient, type SarvamAI } from "sarvamai";
 import { evaluatePurchaseMath, formatMoney } from "./shared/finance.ts";
 import { buildPurchaseReply } from "./shared/purchase.ts";
+import { computePauseDecisionBaseline, normalizeProbabilities } from "./shared/purchase.ts";
+import { APP_LANGUAGES, normalizeAppLanguage } from "./shared/languages.ts";
 import { createFirebaseVerifier, requireUser } from "./server/auth.ts";
 import { createBankProvider, createBankRouter } from "./server/bank.ts";
 import { generateWithGemini, getGeminiModel, isGeminiConfigured, extractReceiptWithGemini } from "./server/ai.ts";
 import {
+  buildCoworkCheckupBaseline,
+  buildDemoCoachReply,
+  buildDemoCoolerScript,
+  buildDemoInsights,
+  buildLanguageSystemInstruction,
   cleanTextForSpeech,
+  extractDecisionProbabilities,
   normalizeDictateLanguage,
+  normalizeSaarasLanguage,
   normalizeScannedReceipt,
+  normalizeTokenFactoryModel,
   normalizeTtsLanguage,
   normalizeTtsSpeaker,
+  normalizeVoiceCloningLanguage,
   RECEIPT_DOCAI_SCHEMA,
+  resolveSafeModelId,
   SARVAM_DICTATE_MODEL,
+  SARVAM_PRISM_MODEL,
+  SARVAM_TOKEN_FACTORY_MODEL,
+  SARVAM_TOKEN_FACTORY_MODELS,
+  SARVAM_TRANSLATE_MODEL,
   SARVAM_TTS_MODEL,
+  SARVAM_VOICE_AGENT_MODEL,
 } from "./server/sarvam.ts";
 import {
   EXPENSE_CATEGORIES,
@@ -65,8 +82,20 @@ if (!process.env.SARVAM_API_KEY) {
 
 const PORT = Number(process.env.PORT) || 3000;
 
-const SARVAM_MODEL = "sarvam-105b";
-const SARVAM_STT_MODEL = "saaras:v4";
+const ENV_SECRETS = [process.env.SARVAM_API_KEY, process.env.GEMINI_API_KEY];
+const SARVAM_MODEL = resolveSafeModelId(process.env.SARVAM_MODEL, "sarvam-105b", ENV_SECRETS) as SarvamAI.SarvamModelIds;
+const ACTIVE_SARVAM_PRISM_MODEL = resolveSafeModelId(process.env.SARVAM_PRISM_MODEL, SARVAM_PRISM_MODEL, ENV_SECRETS);
+const SARVAM_STT_MODEL = resolveSafeModelId(process.env.SARVAM_STT_MODEL, "saaras:v4", ENV_SECRETS) as SarvamAI.SpeechToTextModel;
+const ACTIVE_SARVAM_DICTATE_MODEL = resolveSafeModelId(process.env.SARVAM_DICTATE_MODEL, SARVAM_DICTATE_MODEL, ENV_SECRETS);
+const ACTIVE_SARVAM_TTS_MODEL = resolveSafeModelId(process.env.SARVAM_TTS_MODEL, SARVAM_TTS_MODEL, ENV_SECRETS) as SarvamAI.TextToSpeechRequest["model"];
+const ACTIVE_SARVAM_VOICE_AGENT_MODEL = resolveSafeModelId(
+  process.env.SARVAM_VOICE_AGENT_MODEL,
+  SARVAM_VOICE_AGENT_MODEL,
+  ENV_SECRETS
+) as SarvamAI.SarvamModelIds;
+const ACTIVE_SARVAM_TOKEN_FACTORY_MODEL = normalizeTokenFactoryModel(
+  resolveSafeModelId(process.env.SARVAM_TOKEN_FACTORY_MODEL, SARVAM_TOKEN_FACTORY_MODEL, ENV_SECRETS)
+);
 const MAX_VOICE_BYTES = 18 * 1024 * 1024;
 const MAX_DICTATE_SYNC_BYTES = 9_500_000;
 const MAX_RECEIPT_BYTES = 7 * 1024 * 1024;
@@ -93,7 +122,11 @@ const ALLOWED_IMAGE_MIMES: Record<string, { ext: string; geminiMime: "image/jpeg
 function getSarvamClient(): SarvamAIClient | null {
   const apiKey = process.env.SARVAM_API_KEY?.trim();
   if (!apiKey) return null;
-  return new SarvamAIClient({ apiSubscriptionKey: apiKey });
+  const baseUrl = process.env.SARVAM_API_BASE?.trim();
+  return new SarvamAIClient({
+    apiSubscriptionKey: apiKey,
+    ...(baseUrl ? { baseUrl } : {}),
+  });
 }
 
 function stripThinkAndFences(text: string): string {
@@ -863,9 +896,11 @@ async function createApp() {
   // Voice dictation (including long recordings), receipt scanning, and spreadsheets allow larger structured uploads
   app.use("/api/voice", express.json({ limit: "26mb" }));
   app.use("/api/receipts/scan", express.json({ limit: "10mb" }));
+  app.use("/api/document-parse", express.json({ limit: "12mb" }));
   app.use("/api/coach/parse-spreadsheet", express.json({ limit: "512kb" }));
   app.use(express.json({ limit: "128kb" }));
 
+  // Also allow /api/pause-decision inside the standard 128kb JSON parser
   app.get("/api/health", (_req, res) => {
     const sarvamConfigured = Boolean(process.env.SARVAM_API_KEY?.trim());
     const geminiConfigured = isGeminiConfigured();
@@ -879,11 +914,24 @@ async function createApp() {
       bankEnabled: Boolean(bankProvider),
       models: {
         chat: SARVAM_MODEL,
+        prism: ACTIVE_SARVAM_PRISM_MODEL,
         backupChat: geminiConfigured ? getGeminiModel() : null,
         speechToText: SARVAM_STT_MODEL,
-        dictate: SARVAM_DICTATE_MODEL,
-        tts: SARVAM_TTS_MODEL,
+        dictate: ACTIVE_SARVAM_DICTATE_MODEL,
+        tts: ACTIVE_SARVAM_TTS_MODEL,
+        translate: SARVAM_TRANSLATE_MODEL,
+        docAi: "sarvam-vision",
+        voiceAgent: ACTIVE_SARVAM_VOICE_AGENT_MODEL,
+        tokenFactory: ACTIVE_SARVAM_TOKEN_FACTORY_MODEL,
+        tokenFactoryModels: SARVAM_TOKEN_FACTORY_MODELS,
+        contentStudio: "voice-cloning + bulbul:v3",
       },
+      supportedLanguages: APP_LANGUAGES.map((l) => ({
+        code: l.code,
+        label: l.label,
+        nativeLabel: l.nativeLabel,
+      })),
+      demoModeAvailable: true,
       sarvamConfigured,
       geminiConfigured,
     });
@@ -897,6 +945,8 @@ async function createApp() {
   // 1. Personalised Dashboard AI Insights (Sarvam AI primary + Google Gemini backup)
   app.post("/api/insights", async (req, res) => {
     const snapshot = sanitizeSnapshot(req.body?.snapshot);
+    const language = normalizeAppLanguage(req.body?.language);
+    const demoMode = req.body?.demoMode === true;
     if (!snapshot) {
       res.status(400).json({ error: "Missing financial snapshot." });
       return;
@@ -904,18 +954,30 @@ async function createApp() {
 
     const client = getSarvamClient();
     const geminiReady = isGeminiConfigured();
+    if (demoMode || (!client && !geminiReady && req.body?.allowDemoFallback === true)) {
+      res.json({
+        insights: buildDemoInsights(snapshot, language),
+        source: "demo",
+        model: "demo-preview",
+        language,
+      });
+      return;
+    }
+
     if (!client && !geminiReady) {
       res.status(503).json({ error: "AI is not configured on the server yet." });
       return;
     }
 
+    const langInstruction = buildLanguageSystemInstruction(language);
     const messages: SarvamAI.ChatCompletionRequestMessage[] = [
       {
         role: "system",
         content: [
-          "You are PAUSE, an intelligent personal finance assistant tailored for Mauritius.",
+          "You are PAUSE, an intelligent personal finance assistant tailored for India and Mauritius.",
           "Analyze ONLY the exact numbers provided in the snapshot across all 3 accounts (Savings balance, Personal spending balance, Emergency fund balance), multi-month trends, subscriptions, and goals.",
           "Never invent transactions, amounts, or bank activity. Never claim to execute transfers.",
+          langInstruction,
           'Return a JSON object {"insights": [...]} containing exactly 3 objects, each having keys: "title" (3-6 word headline), "body" (1-2 concise sentences citing exact figures), and "tone" ("positive", "caution", or "tip").',
         ].join(" "),
       },
@@ -999,7 +1061,7 @@ async function createApp() {
         }
         const insights = parseInsightsPayload(response.choices?.[0]?.message?.content ?? "{}");
         if (insights.length > 0) {
-          res.json({ insights, source: "sarvam" });
+          res.json({ insights, source: "sarvam", model: SARVAM_MODEL, language });
           return;
         }
       } catch (err) {
@@ -1014,6 +1076,7 @@ async function createApp() {
 
     if (geminiReady) {
       try {
+        const geminiModel = getGeminiModel();
         const raw = await generateWithGemini(
           messages.map((m) => ({
             role: m.role as "system" | "user" | "assistant",
@@ -1023,7 +1086,7 @@ async function createApp() {
         );
         const insights = parseInsightsPayload(raw);
         if (insights.length > 0) {
-          res.json({ insights, source: "gemini" });
+          res.json({ insights, source: "gemini", model: geminiModel, language });
           return;
         }
       } catch (err) {
@@ -1046,6 +1109,8 @@ async function createApp() {
     const question = typeof req.body?.message === "string" ? req.body.message.trim() : "";
     const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
     const wantStream = req.body?.stream === true;
+    const language = normalizeAppLanguage(req.body?.language);
+    const demoMode = req.body?.demoMode === true;
 
     if (!snapshot) {
       res.status(400).json({ error: "Missing financial snapshot." });
@@ -1058,21 +1123,52 @@ async function createApp() {
 
     const client = getSarvamClient();
     const geminiReady = isGeminiConfigured();
+
+    if (demoMode) {
+      const demoReply = buildDemoCoachReply(question, snapshot, language);
+      if (wantStream) {
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.flushHeaders?.();
+        writeSseEvent(res, "status", { phase: "writing" });
+        writeSseEvent(res, "delta", { text: demoReply });
+        writeSseEvent(res, "done", {
+          reply: demoReply,
+          actions: [],
+          provider: "demo",
+          model: "demo-preview",
+          language,
+        });
+        res.end();
+        return;
+      }
+      res.json({
+        reply: demoReply,
+        actions: [],
+        provider: "demo",
+        model: "demo-preview",
+        language,
+      });
+      return;
+    }
+
     if (!client && !geminiReady) {
       res.status(503).json({
-        error: "AI is not set up on this server yet. Add SARVAM_API_KEY or GEMINI_API_KEY and restart.",
+        error: "AI is not set up on this server yet. Add SARVAM_API_KEY or GEMINI_API_KEY, or turn on Demo Preview in Settings.",
       });
       return;
     }
 
     const systemPrompt = [
-      "You are the PAUSE AI Financial Coach — a calm, sharp, supportive personal finance advisor tailored for Mauritius (currency MUR / Rs, students, young adults, professionals, and irregular earners).",
+      "You are the PAUSE AI Financial Coach — a calm, sharp, supportive personal finance advisor tailored for India and Mauritius (students, young adults, professionals, and irregular earners).",
+      buildLanguageSystemInstruction(language),
       "PAUSE organizes money into 3 accounts: Savings balance, Personal spending balance, and Emergency fund balance. There is NO Essentials bucket.",
       "Ground EVERY number strictly in the user's real financial snapshot below.",
       "Do NOT invent any transactions, account balances, or goals that are not in the snapshot.",
       "CRITICAL TOOL EXECUTION RULE:",
       "- You CANNOT modify balances or show interactive buttons via plain text alone. Saying 'I logged this' or 'tap a button below' without calling a tool does NOTHING.",
-      "- Whenever the user wants to log, add, record, or enter an expense or income (EVEN if all account balances are Rs 0 or the account is brand new), you MUST invoke `propose_transaction`.",
+      "- Whenever the user wants to log, add, record, or enter an expense or income (EVEN if all account balances are 0 or the account is brand new), you MUST invoke `propose_transaction`.",
       "TRANSACTION ACTIONS:",
       "- When the user asks to log/add an expense (e.g., 'Log a 50 rupee lunch'), call `propose_transaction` with `txType: 'expense'`. If the user did NOT name an account, set `debitAccount: 'personal'` and `accountSpecified: false`. Tell them it was logged to **Personal spending** and ask which account they want it debited from (**Personal spending**, **Savings**, or **Emergency funds**).",
       "- When the user asks to log/add an income (e.g., 'Log 5000 salary', 'Add 2000 freelance'), call `propose_transaction` with `txType: 'income'`. If they didn't choose Auto-split or a specific account, set `accountSpecified: false` and ask if they want to **Auto-split** or send 100% to **Personal spending**, **Savings**, or **Emergency funds** (they can tap a button below or reply).",
@@ -1216,6 +1312,8 @@ async function createApp() {
 
       try {
         let emittedAnyText = false;
+        let usedProvider: "sarvam" | "gemini" = "sarvam";
+        let usedModel: string = SARVAM_MODEL;
         const emit = (part: string) => {
           if (!part) return;
           if (!emittedAnyText) {
@@ -1241,26 +1339,26 @@ async function createApp() {
           ) {
             try {
               const rescue = await client.chat.completions({
-              model: SARVAM_MODEL,
-              reasoning_effort: "low",
-              max_tokens: 512,
-              tools: COACH_TOOLS,
-              tool_choice: (explicitTxIntent
-                ? { type: "function", function: { name: "propose_transaction" } }
-                : "required") as unknown as "auto",
-              messages: [
-                ...baseMessages,
-                {
-                  role: "user",
-                  content:
-                    "Execute the exact PAUSE tool call (`propose_transaction`, `update_transaction`, or `delete_transaction`) for this request now.",
-                },
-              ],
-            });
-            const rescuedCalls = rescue.choices?.[0]?.message?.tool_calls ?? [];
-            if (rescuedCalls.length > 0) {
-              pass.toolCalls = rescuedCalls;
-            }
+                model: SARVAM_MODEL,
+                reasoning_effort: "low",
+                max_tokens: 512,
+                tools: COACH_TOOLS,
+                tool_choice: (explicitTxIntent
+                  ? { type: "function", function: { name: "propose_transaction" } }
+                  : "required") as unknown as "auto",
+                messages: [
+                  ...baseMessages,
+                  {
+                    role: "user",
+                    content:
+                      "Execute the exact PAUSE tool call (`propose_transaction`, `update_transaction`, or `delete_transaction`) for this request now.",
+                  },
+                ],
+              });
+              const rescuedCalls = rescue.choices?.[0]?.message?.tool_calls ?? [];
+              if (rescuedCalls.length > 0) {
+                pass.toolCalls = rescuedCalls;
+              }
             } catch {
               // Keep graceful response if forced tool pass fails
             }
@@ -1335,7 +1433,7 @@ async function createApp() {
         }
 
         // Resilience fallback: if "low" reasoning returned empty text, retry swiftly with reasoning off
-        if (!pass.text && reasoningEffort === "low" && !clientClosed) {
+        if (!pass.text && client && reasoningEffort === "low" && !clientClosed) {
           const fallbackPass = await runStreamedCompletion(baseMessages, null, false, emit);
           pass.text = fallbackPass.text;
         }
@@ -1359,6 +1457,10 @@ async function createApp() {
               emit(backup.reply);
               pass.text = backup.reply;
             }
+            if (backup.reply || backup.actions.length > 0) {
+              usedProvider = "gemini";
+              usedModel = getGeminiModel();
+            }
           } catch (backupErr) {
             console.error("Gemini backup coach stream failed:", backupErr instanceof Error ? backupErr.name : "unknown");
           }
@@ -1376,6 +1478,9 @@ async function createApp() {
         writeSseEvent(res, "done", {
           reply: finalReply || "Here is a ready-to-confirm action card based on your request.",
           actions,
+          provider: usedProvider,
+          model: usedModel,
+          language,
         });
         res.end();
       } catch (err) {
@@ -1404,6 +1509,9 @@ async function createApp() {
               writeSseEvent(res, "done", {
                 reply: backup.reply || "Here is a ready-to-confirm action card based on your request.",
                 actions: backup.actions,
+                provider: "gemini",
+                model: getGeminiModel(),
+                language,
               });
               res.end();
               return;
@@ -1423,6 +1531,8 @@ async function createApp() {
     try {
       const actions: CoachAction[] = [];
       let reply = "";
+      let usedProvider: "sarvam" | "gemini" = "sarvam";
+      let usedModel: string = SARVAM_MODEL;
 
       if (client) {
         const response = await client.chat.completions({
@@ -1521,6 +1631,8 @@ async function createApp() {
         );
         reply = backup.reply;
         actions.push(...backup.actions);
+        usedProvider = "gemini";
+        usedModel = getGeminiModel();
       }
 
       if (!reply && actions.length === 0) {
@@ -1531,6 +1643,9 @@ async function createApp() {
       res.json({
         reply: reply || "Here is a ready-to-confirm action card based on your request.",
         actions,
+        provider: usedProvider,
+        model: usedModel,
+        language,
       });
     } catch (err) {
       console.error(
@@ -1552,6 +1667,9 @@ async function createApp() {
             res.json({
               reply: backup.reply || "Here is a ready-to-confirm action card based on your request.",
               actions: backup.actions,
+              provider: "gemini",
+              model: getGeminiModel(),
+              language,
             });
             return;
           }
@@ -1564,12 +1682,14 @@ async function createApp() {
     }
   });
 
-  // 3. Before You Buy Smart Purchase Decision Assistant (Sarvam AI strict JSON schema + deterministic math)
-  app.post("/api/before-you-buy", async (req, res) => {
+  // 3. Before You Buy & Sarvam Prism Decision-Probability Engine (/api/pause-decision + /api/before-you-buy)
+  const handlePauseDecision = async (req: express.Request, res: express.Response) => {
     const snapshot = sanitizeSnapshot(req.body?.snapshot);
     const item = typeof req.body?.item === "string" ? req.body.item.trim() : "";
     const price = Number(req.body?.price);
     const essential = Boolean(req.body?.essential);
+    const language = normalizeAppLanguage(req.body?.language);
+    const demoMode = req.body?.demoMode === true;
 
     if (!snapshot) {
       res.status(400).json({ error: "Missing financial snapshot." });
@@ -1588,6 +1708,7 @@ async function createApp() {
     const money = (n: number) => formatMoney(n, snapshot.currency);
 
     const localReply = buildPurchaseReply(snapshot, price, essential);
+    const baseline = computePauseDecisionBaseline(snapshot, price, essential);
     const verdictLabel = localReply.headline;
     const fallbackHeadline = localReply.headline;
     const fallbackExplanation = localReply.explanation;
@@ -1596,16 +1717,36 @@ async function createApp() {
 
     const client = getSarvamClient();
     const geminiReady = isGeminiConfigured();
-    if (!client && !geminiReady) {
-      const result: BeforeYouBuyResult = {
+
+    if (demoMode) {
+      res.json({
         ...localReply,
         item,
-        source: "local",
-      };
-      res.json(result);
+        probabilities: baseline.probabilities,
+        goalImpact: baseline.goalImpact,
+        nudge: baseline.nudge,
+        source: "demo",
+        model: "demo-preview",
+        language,
+      } satisfies BeforeYouBuyResult);
       return;
     }
 
+    if (!client && !geminiReady) {
+      res.json({
+        ...localReply,
+        item,
+        probabilities: baseline.probabilities,
+        goalImpact: baseline.goalImpact,
+        nudge: baseline.nudge,
+        source: "local",
+        model: "pause-math",
+        language,
+      } satisfies BeforeYouBuyResult);
+      return;
+    }
+
+    const langInstruction = buildLanguageSystemInstruction(language);
     const buyMessages: SarvamAI.ChatCompletionRequestMessage[] = [
       {
         role: "system",
@@ -1614,7 +1755,8 @@ async function createApp() {
           "Use ONLY the exact calculated numbers supplied.",
           "Never invent transactions or change the verdict.",
           "Be calm, direct, practical, and encouraging.",
-          'Return ONLY a JSON object with keys: "headline" (3-6 word verdict headline), "explanation" (2 concise sentences explaining why using the exact figures), and "savingsPlan" (1-2 practical sentences on saving for it without hurting Savings or Emergency funds).',
+          langInstruction,
+          'Return ONLY a JSON object with keys: "headline" (3-6 word verdict headline), "explanation" (2 concise sentences explaining why using the exact figures), "savingsPlan" (1-2 practical sentences on saving for it without hurting Savings or Emergency funds), "nudge" (1-2 warm spoken sentences ideal for voice nudge playback), "goalImpactSummary" (1 concise sentence summarizing impact on their goals), and "probabilities" ({ "buy": number, "pause": number, "cooler24h": number } summing to 100).',
         ].join(" "),
       },
       {
@@ -1627,6 +1769,7 @@ async function createApp() {
           `Remaining personal budget after purchase: ${money(math.remainingPersonalAfter)}`,
           `Remaining personal spending balance after purchase: ${money(math.remainingBalanceAfter)}`,
           `Suggested savings plan: ${money(math.suggestedWeeklySave)}/week for ~${math.weeksToSave} weeks`,
+          `Baseline goal impact: ${baseline.goalImpact.summary}`,
           "",
           "User financial snapshot:",
           summarizeSnapshotForPrompt(snapshot),
@@ -1645,8 +1788,20 @@ async function createApp() {
             headline: { type: "string" },
             explanation: { type: "string" },
             savingsPlan: { type: "string" },
+            nudge: { type: "string" },
+            goalImpactSummary: { type: "string" },
+            probabilities: {
+              type: "object",
+              properties: {
+                buy: { type: "number" },
+                pause: { type: "number" },
+                cooler24h: { type: "number" },
+              },
+              required: ["buy", "pause", "cooler24h"],
+              additionalProperties: false,
+            },
           },
-          required: ["headline", "explanation", "savingsPlan"],
+          required: ["headline", "explanation", "savingsPlan", "nudge", "goalImpactSummary", "probabilities"],
           additionalProperties: false,
         },
       },
@@ -1654,9 +1809,20 @@ async function createApp() {
 
     const toPurchaseResult = (
       raw: string,
-      source: "sarvam" | "gemini"
+      source: "sarvam" | "gemini",
+      model: string,
+      prismProbabilities?: { buy: number; pause: number; cooler24h: number } | null
     ): BeforeYouBuyResult => {
       const parsed = parseJsonValue<Record<string, unknown>>(raw, {});
+      const llmProbabilities = extractDecisionProbabilities(
+        (parsed.probabilities as Record<string, unknown> | undefined) ?? null,
+        baseline.probabilities
+      );
+      const goalSummary =
+        typeof parsed.goalImpactSummary === "string" && parsed.goalImpactSummary.trim()
+          ? parsed.goalImpactSummary.trim().slice(0, 220)
+          : baseline.goalImpact.summary;
+
       return {
         item,
         price,
@@ -1674,6 +1840,15 @@ async function createApp() {
           typeof parsed.savingsPlan === "string" && parsed.savingsPlan.trim()
             ? parsed.savingsPlan.trim().slice(0, 320)
             : fallbackPlan,
+        nudge:
+          typeof parsed.nudge === "string" && parsed.nudge.trim()
+            ? parsed.nudge.trim().slice(0, 280)
+            : baseline.nudge,
+        probabilities: prismProbabilities ?? llmProbabilities,
+        goalImpact: {
+          ...baseline.goalImpact,
+          summary: goalSummary,
+        },
         suggestedWeeklySave: math.suggestedWeeklySave,
         weeksToSave: math.weeksToSave,
         daysOfAllowance: math.daysOfAllowance,
@@ -1681,36 +1856,79 @@ async function createApp() {
         remainingBalanceAfter: math.remainingBalanceAfter,
         impactNote,
         source,
+        model,
+        language,
       };
     };
 
     if (client) {
       try {
-        let response;
-        try {
-          response = await client.chat.completions({
-            model: SARVAM_MODEL,
-            reasoning_effort: null as unknown as "low",
-            max_tokens: 1024,
-            response_format: buySchema,
-            messages: buyMessages,
-          });
-        } catch (schemaErr) {
-          const statusCode = (schemaErr as { statusCode?: number })?.statusCode;
-          if (statusCode === 400 || statusCode === 422) {
-            response = await client.chat.completions({
+        const prismPromise = client.decisions
+          .create({
+            model: ACTIVE_SARVAM_PRISM_MODEL,
+            state: [
+              `Item: ${item}, Price: ${money(price)}, Essential: ${essential}`,
+              `Computed verdict: ${math.verdict}, Days of allowance: ${math.daysOfAllowance}`,
+              `Remaining personal after: ${money(math.remainingPersonalAfter)}, Remaining balance after: ${money(math.remainingBalanceAfter)}`,
+              `Goal impact: ${baseline.goalImpact.summary}`,
+              summarizeSnapshotForPrompt(snapshot),
+            ].join("\n"),
+            questions: {
+              pause_decision: {
+                type: "choice",
+                instructions:
+                  "Evaluate the best immediate purchase decision for this person right now based strictly on their budget and savings goals.",
+                criteria: {
+                  buy: "Buy now: comfortably fits personal budget without straining daily allowance or delaying savings goals.",
+                  pause: "Pause and reconsider: borderline expense that consumes multiple days of allowance or slows a savings goal.",
+                  cooler24h: "24-hour cooler: non-essential or budget-straining item best placed in a 24-hour cooling-off pause.",
+                },
+              },
+            },
+          })
+          .then((prismRes) => {
+            const ans = prismRes.answers?.pause_decision;
+            if (ans && ans.type === "choice" && ans.probabilities) {
+              return normalizeProbabilities(
+                Number(ans.probabilities.buy ?? 0) * 100,
+                Number(ans.probabilities.pause ?? 0) * 100,
+                Number(ans.probabilities.cooler24h ?? 0) * 100
+              );
+            }
+            return null;
+          })
+          .catch(() => null);
+
+        const chatPromise = (async () => {
+          try {
+            return await client.chat.completions({
               model: SARVAM_MODEL,
               reasoning_effort: null as unknown as "low",
               max_tokens: 1024,
-              response_format: { type: "json_object" },
+              response_format: buySchema,
               messages: buyMessages,
             });
-          } else {
+          } catch (schemaErr) {
+            const statusCode = (schemaErr as { statusCode?: number })?.statusCode;
+            if (statusCode === 400 || statusCode === 422) {
+              return await client.chat.completions({
+                model: SARVAM_MODEL,
+                reasoning_effort: null as unknown as "low",
+                max_tokens: 1024,
+                response_format: { type: "json_object" },
+                messages: buyMessages,
+              });
+            }
             throw schemaErr;
           }
-        }
+        })();
+
+        const [prismProbabilities, response] = await Promise.all([prismPromise, chatPromise]);
         const raw = response.choices?.[0]?.message?.content ?? "{}";
-        res.json(toPurchaseResult(raw, "sarvam"));
+        const modelLabel = prismProbabilities
+          ? `${SARVAM_MODEL} + ${ACTIVE_SARVAM_PRISM_MODEL}`
+          : SARVAM_MODEL;
+        res.json(toPurchaseResult(raw, "sarvam", modelLabel, prismProbabilities));
         return;
       } catch (err) {
         console.error("Sarvam before-you-buy failed:", err instanceof Error ? err.name : "unknown");
@@ -1719,6 +1937,7 @@ async function createApp() {
 
     if (geminiReady) {
       try {
+        const geminiModel = getGeminiModel();
         const raw = await generateWithGemini(
           buyMessages.map((m) => ({
             role: m.role as "system" | "user" | "assistant",
@@ -1726,7 +1945,7 @@ async function createApp() {
           })),
           { maxOutputTokens: 1024, jsonMode: true }
         );
-        res.json(toPurchaseResult(raw, "gemini"));
+        res.json(toPurchaseResult(raw, "gemini", geminiModel));
         return;
       } catch (err) {
         console.error("Gemini backup before-you-buy failed:", err instanceof Error ? err.name : "unknown");
@@ -1736,11 +1955,19 @@ async function createApp() {
     res.json({
       ...localReply,
       item,
+      probabilities: baseline.probabilities,
+      goalImpact: baseline.goalImpact,
+      nudge: baseline.nudge,
       source: "local",
+      model: "pause-math",
+      language,
     } satisfies BeforeYouBuyResult);
-  });
+  };
 
-  // 4. Sarvam Dictate (live clean dictation & long recordings up to 1 hour via Dictate Jobs)
+  app.post("/api/before-you-buy", handlePauseDecision);
+  app.post("/api/pause-decision", handlePauseDecision);
+
+  // 4. Sarvam STT (Saaras v4 & Sarvam Dictate — live clean dictation & long recordings up to 1 hour)
   app.post("/api/voice", async (req, res) => {
     const rawBase64 = typeof req.body?.audioBase64 === "string" ? req.body.audioBase64.trim() : "";
     const rawMime = typeof req.body?.mimeType === "string" ? req.body.mimeType : "audio/webm";
@@ -1748,7 +1975,9 @@ async function createApp() {
     const filename = ALLOWED_AUDIO_MIMES[baseMime];
     const isLiveChunk = req.body?.liveChunk === true;
     const forceLongJob = req.body?.longRecording === true;
+    const preferSaaras = req.body?.sttEngine === "saaras";
     const dictateLanguage = normalizeDictateLanguage(req.body?.languageCode);
+    const saarasLanguage = normalizeSaarasLanguage(req.body?.languageCode);
 
     if (!filename) {
       res.status(400).json({ error: "Unsupported audio format." });
@@ -1778,6 +2007,37 @@ async function createApp() {
     ];
 
     try {
+      // Explicit Saaras v4 STT path when requested on <= 4 MB segments
+      if (preferSaaras && !forceLongJob && audioBuffer.length <= 4 * 1024 * 1024) {
+        const sttRes = await client.speechToText.transcribe({
+          file: {
+            data: audioBuffer,
+            filename,
+            contentType: baseMime,
+          },
+          model: SARVAM_STT_MODEL,
+          mode: "transcribe",
+          language_code: saarasLanguage,
+        });
+        const transcript = typeof sttRes.transcript === "string" ? sttRes.transcript.trim() : "";
+        if (!transcript) {
+          if (isLiveChunk) {
+            res.json({ transcript: "", silent: true, languageCode: null, model: SARVAM_STT_MODEL, provider: "sarvam" });
+            return;
+          }
+          res.status(422).json({ error: "Could not detect speech in that recording. Please try again." });
+          return;
+        }
+        res.json({
+          transcript,
+          languageCode: sttRes.language_code ?? null,
+          model: SARVAM_STT_MODEL,
+          mode: "saaras",
+          provider: "sarvam",
+        });
+        return;
+      }
+
       // Long recording path (> 9.5 MB or explicit long audio upload) uses Sarvam Dictate Jobs
       if (forceLongJob || audioBuffer.length > MAX_DICTATE_SYNC_BYTES) {
         const job = await client.dictate.jobs.create({
@@ -1828,8 +2088,9 @@ async function createApp() {
           transcript,
           rawTranscript: finalResult.transcript ?? transcript,
           languageCode: finalResult.language_code ?? null,
-          model: finalResult.model ?? SARVAM_DICTATE_MODEL,
+          model: finalResult.model ?? ACTIVE_SARVAM_DICTATE_MODEL,
           mode: "dictate-job",
+          provider: "sarvam",
         });
         return;
       }
@@ -1851,7 +2112,7 @@ async function createApp() {
         const transcript = (result.text || result.transcript || "").trim();
         if (!transcript) {
           if (isLiveChunk) {
-            res.json({ transcript: "", silent: true, languageCode: null, model: result.model });
+            res.json({ transcript: "", silent: true, languageCode: null, model: result.model, provider: "sarvam" });
             return;
           }
           res.status(422).json({ error: "Could not detect speech in that recording. Please try again." });
@@ -1862,8 +2123,9 @@ async function createApp() {
           transcript,
           rawTranscript: result.transcript ?? transcript,
           languageCode: result.language_code ?? null,
-          model: result.model ?? SARVAM_DICTATE_MODEL,
+          model: result.model ?? ACTIVE_SARVAM_DICTATE_MODEL,
           mode: "dictate",
+          provider: "sarvam",
         });
         return;
       } catch (dictateErr) {
@@ -1877,12 +2139,12 @@ async function createApp() {
             },
             model: SARVAM_STT_MODEL,
             mode: "transcribe",
-            language_code: "unknown",
+            language_code: saarasLanguage,
           });
           const fallbackText = typeof fallback.transcript === "string" ? fallback.transcript.trim() : "";
           if (!fallbackText) {
             if (isLiveChunk) {
-              res.json({ transcript: "", silent: true, languageCode: null, model: SARVAM_STT_MODEL });
+              res.json({ transcript: "", silent: true, languageCode: null, model: SARVAM_STT_MODEL, provider: "sarvam" });
               return;
             }
             res.status(422).json({ error: "Could not detect speech in that recording. Please try again." });
@@ -1892,7 +2154,8 @@ async function createApp() {
             transcript: fallbackText,
             languageCode: fallback.language_code ?? null,
             model: SARVAM_STT_MODEL,
-            mode: "stt-fallback",
+            mode: "saaras-fallback",
+            provider: "sarvam",
           });
           return;
         }
@@ -1932,7 +2195,7 @@ async function createApp() {
         text: cleanedText,
         language_code: languageCode,
         speaker,
-        model: SARVAM_TTS_MODEL,
+        model: ACTIVE_SARVAM_TTS_MODEL,
         enable_preprocessing: true,
         output_audio_codec: "mp3",
       });
@@ -1948,7 +2211,8 @@ async function createApp() {
         mimeType: "audio/mpeg",
         languageCode,
         speaker,
-        model: SARVAM_TTS_MODEL,
+        model: ACTIVE_SARVAM_TTS_MODEL,
+        provider: "sarvam",
       });
     } catch (err) {
       console.error(
@@ -2263,6 +2527,698 @@ async function createApp() {
 
     const { status, message } = formatAiError(lastError ?? new Error("Spreadsheet parsing failed"));
     res.status(status).json({ error: message });
+  });
+
+  // 8. Mayura / Sarvam Translate — Quick Translate, Auto-Detect & Transliterate
+  app.post("/api/translate", async (req, res) => {
+    const rawText = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    const targetLanguage = normalizeAppLanguage(req.body?.targetLanguage);
+    const mode = req.body?.mode === "transliterate" ? "transliterate" : "translate";
+    const demoMode = Boolean(req.body?.demoMode);
+
+    if (!rawText) {
+      res.status(400).json({ error: "Provide text to translate." });
+      return;
+    }
+    const input = rawText.slice(0, 1200);
+    const client = getSarvamClient();
+    const geminiReady = isGeminiConfigured();
+
+    if (demoMode || (!client && !geminiReady)) {
+      const targetMeta = APP_LANGUAGES.find((l) => l.code === targetLanguage) ?? APP_LANGUAGES[0];
+      res.json({
+        translatedText:
+          mode === "transliterate"
+            ? `[${targetMeta.nativeLabel} script preview] ${input}`
+            : `[${targetMeta.label} preview] ${input}`,
+        detectedLanguage: "auto",
+        targetLanguage,
+        mode,
+        provider: "demo",
+        model: SARVAM_TRANSLATE_MODEL,
+      });
+      return;
+    }
+
+    if (client) {
+      try {
+        let detectedLanguage = "en-IN";
+        try {
+          const idRes = await client.text.identifyLanguage({ input: input.slice(0, 500) });
+          if (idRes.language_code) {
+            detectedLanguage = normalizeAppLanguage(idRes.language_code);
+          }
+        } catch {
+          detectedLanguage = "en-IN";
+        }
+
+        const safeTarget = (targetLanguage === "od-IN" ? "od-IN" : targetLanguage) as SarvamAI.TranslateTargetLanguage;
+        const safeSource = (detectedLanguage === "od-IN" ? "od-IN" : detectedLanguage) as SarvamAI.TranslateSourceLanguage;
+
+        if (mode === "transliterate") {
+          const tr = await client.text.transliterate({
+            input,
+            source_language_code: safeSource as SarvamAI.TransliterateSourceLanguage,
+            target_language_code: safeTarget as SarvamAI.TranslatiterateTargetLanguage,
+            spoken_form: false,
+          });
+          res.json({
+            translatedText: (tr.transliterated_text || input).trim(),
+            detectedLanguage,
+            targetLanguage,
+            mode: "transliterate",
+            provider: "sarvam",
+            model: SARVAM_TRANSLATE_MODEL,
+          });
+          return;
+        }
+
+        const result = await client.text.translate({
+          input,
+          source_language_code: "auto" as SarvamAI.TranslateSourceLanguage,
+          target_language_code: safeTarget,
+          model: "mayura:v1",
+          mode: "modern-colloquial",
+          numerals_format: "international",
+        });
+
+        res.json({
+          translatedText: (result.translated_text || input).trim(),
+          detectedLanguage: result.source_language_code || detectedLanguage,
+          targetLanguage,
+          mode: "translate",
+          provider: "sarvam",
+          model: SARVAM_TRANSLATE_MODEL,
+        });
+        return;
+      } catch (err) {
+        console.error("Sarvam Translate failed:", err instanceof Error ? err.name : "unknown");
+      }
+    }
+
+    if (geminiReady) {
+      try {
+        const targetMeta = APP_LANGUAGES.find((l) => l.code === targetLanguage) ?? APP_LANGUAGES[0];
+        const prompt =
+          mode === "transliterate"
+            ? `Transliterate the following text into ${targetMeta.promptName} script preserving pronunciation. Return ONLY the transliterated text.`
+            : `Translate the following text accurately into ${targetMeta.promptName}. Keep numbers and currency symbols intact. Return ONLY the translation.`;
+        const translatedText = stripThinkAndFences(
+          await generateWithGemini(
+            [
+              { role: "system", content: prompt },
+              { role: "user", content: input },
+            ],
+            { maxOutputTokens: 512 }
+          )
+        );
+        res.json({
+          translatedText: translatedText || input,
+          detectedLanguage: "auto",
+          targetLanguage,
+          mode,
+          provider: "gemini",
+          model: getGeminiModel(),
+        });
+        return;
+      } catch {
+        // fall through to clean local fallback
+      }
+    }
+
+    res.status(502).json({ error: "Translation is temporarily unavailable. Please retry." });
+  });
+
+  // 9. Document AI (Sarvam Vision) — Parse receipt images AND PDF statements for review (never auto-saves)
+  app.post("/api/document-parse", async (req, res) => {
+    const rawBase64 = typeof req.body?.fileBase64 === "string" ? req.body.fileBase64.trim() : "";
+    const rawMime = typeof req.body?.mimeType === "string" ? req.body.mimeType : "image/jpeg";
+    const baseMime = rawMime.split(";")[0].trim().toLowerCase();
+    const demoMode = Boolean(req.body?.demoMode);
+    const validCur = ["MUR", "USD", "EUR", "GBP", "INR", "ZAR"];
+    const currency =
+      typeof req.body?.currency === "string" && validCur.includes(req.body.currency)
+        ? (req.body.currency as "MUR" | "USD" | "EUR" | "GBP" | "INR" | "ZAR")
+        : "MUR";
+
+    const docMimes: Record<string, { ext: string; geminiMime: "image/jpeg" | "image/png" | "image/webp" | "application/pdf" }> = {
+      ...ALLOWED_IMAGE_MIMES,
+      "application/pdf": { ext: "statement.pdf", geminiMime: "application/pdf" },
+    };
+    const mimeMeta = docMimes[baseMime];
+    if (!mimeMeta) {
+      res.status(400).json({ error: "Upload a JPG, PNG, WebP receipt image or PDF statement." });
+      return;
+    }
+
+    const todayISO = new Date().toISOString().slice(0, 10);
+    if (demoMode) {
+      res.json({
+        document: {
+          merchant: mimeMeta.geminiMime === "application/pdf" ? "Sample Bank Statement" : "Sample Supermarket",
+          description: mimeMeta.geminiMime === "application/pdf" ? "Statement grocery entry" : "Groceries & essentials",
+          amount: mimeMeta.geminiMime === "application/pdf" ? 1450 : 680,
+          date: todayISO,
+          category: "Food",
+          paymentMethod: mimeMeta.geminiMime === "application/pdf" ? "Bank transfer" : "Card",
+          itemsSummary: "Sample preview extracted values — review before saving.",
+          source: "sarvam",
+        },
+        provider: "demo",
+        model: "sarvam-vision",
+      });
+      return;
+    }
+
+    if (!rawBase64 || !/^[A-Za-z0-9+/=]+$/.test(rawBase64)) {
+      res.status(400).json({ error: "Missing or invalid document payload." });
+      return;
+    }
+    const fileBuffer = Buffer.from(rawBase64, "base64");
+    if (fileBuffer.length === 0 || fileBuffer.length > MAX_RECEIPT_BYTES) {
+      res.status(400).json({ error: "File must be under 7 MB." });
+      return;
+    }
+
+    const client = getSarvamClient();
+    const geminiReady = isGeminiConfigured();
+    if (!client && !geminiReady) {
+      res.status(503).json({ error: "Document AI is not configured yet. Enable Demo Preview to test." });
+      return;
+    }
+
+    let lastError: unknown = null;
+    if (client) {
+      try {
+        const job = await client.docAi.extract({
+          file: [
+            {
+              data: fileBuffer,
+              filename: mimeMeta.ext,
+              contentType: mimeMeta.geminiMime,
+            },
+          ],
+          schema: RECEIPT_DOCAI_SCHEMA,
+          language: "en-IN",
+          output_format: "json",
+          mode: "basic",
+          auto_orient: true,
+          instructions: `Extract the main merchant/store name, concise 2-6 word expense description, final total amount paid, date (YYYY-MM-DD, today is ${todayISO}), category, payment method, and brief summary. If this is a PDF bank/card statement, extract the largest or most recent debit expense entry. Currency context is ${currency}.`,
+        });
+
+        let extractedResult: Record<string, unknown> | null = null;
+        for (let attempt = 0; attempt < 22; attempt++) {
+          await new Promise((r) => setTimeout(r, 900));
+          const st = await client.docAi.getStatus(job.job_id);
+          if (st.status === "completed" || st.status === "partially_completed") {
+            const results = (await client.docAi.getResults(job.job_id, { format: "json" })) as {
+              result?: Record<string, unknown>;
+            };
+            extractedResult = results?.result ?? null;
+            break;
+          }
+          if (st.status === "failed" || st.status === "rejected") {
+            break;
+          }
+        }
+
+        if (extractedResult) {
+          const doc = normalizeScannedReceipt(extractedResult, "sarvam", todayISO, currency);
+          if (doc) {
+            res.json({ document: doc, provider: "sarvam", model: "sarvam-vision" });
+            return;
+          }
+        }
+      } catch (err) {
+        lastError = err;
+        console.error("Sarvam DocAI parse failed:", err instanceof Error ? err.name : "unknown");
+      }
+    }
+
+    if (geminiReady) {
+      try {
+        const raw = await extractReceiptWithGemini(
+          rawBase64,
+          mimeMeta.geminiMime,
+          EXPENSE_CATEGORIES,
+          PAYMENT_METHODS
+        );
+        const doc = normalizeScannedReceipt(raw, "gemini", todayISO, currency);
+        if (doc) {
+          res.json({ document: doc, provider: "gemini", model: getGeminiModel() });
+          return;
+        }
+      } catch (err) {
+        lastError = err;
+        console.error("Gemini document parse fallback failed:", err instanceof Error ? err.name : "unknown");
+      }
+    }
+
+    const { status, message } = formatAiError(lastError ?? new Error("Document parsing failed"));
+    res.status(status).json({ error: message });
+  });
+
+  // 10. Voice Agents — Live Pause Intervention conversational turn (Sarvam 105B + Bulbul v3)
+  app.post("/api/voice-agent/turn", async (req, res) => {
+    const item = typeof req.body?.item === "string" ? req.body.item.trim().slice(0, 120) : "this item";
+    const price = Number(req.body?.price);
+    const essential = Boolean(req.body?.essential);
+    const language = normalizeAppLanguage(req.body?.language);
+    const speaker = normalizeTtsSpeaker(req.body?.speaker);
+    const demoMode = Boolean(req.body?.demoMode);
+    const snapshot = sanitizeSnapshot(req.body?.snapshot);
+    const userMessage = typeof req.body?.message === "string" ? req.body.message.trim().slice(0, 500) : "";
+    const historyRaw = Array.isArray(req.body?.history) ? req.body.history.slice(-8) : [];
+
+    if (!snapshot || !Number.isFinite(price) || price <= 0) {
+      res.status(400).json({ error: "Provide a valid purchase item, price, and snapshot." });
+      return;
+    }
+
+    const baseline = computePauseDecisionBaseline(snapshot, price, essential);
+    const money = (n: number) => formatMoney(n, snapshot.currency);
+
+    async function synthesizeSafe(text: string, client: SarvamAIClient | null) {
+      if (!client) return null;
+      try {
+        const ttsRes = await client.textToSpeech.convert({
+          text: cleanTextForSpeech(text, 700),
+          language_code: normalizeTtsLanguage(language),
+          speaker,
+          model: ACTIVE_SARVAM_TTS_MODEL,
+          enable_preprocessing: true,
+          output_audio_codec: "wav",
+        });
+        const first = ttsRes.audios?.[0];
+        return typeof first === "string" && first.length > 0 ? first : null;
+      } catch {
+        return null;
+      }
+    }
+
+    const client = getSarvamClient();
+    const geminiReady = isGeminiConfigured();
+
+    if (demoMode || (!client && !geminiReady)) {
+      const reply = userMessage
+        ? `I hear you! For "${item}" (${money(price)}), waiting 24 hours protects ${baseline.goalImpact.summary} Want to park it in your cooler or skip and save ${money(price)} today?`
+        : `Hey, let's take a quick pause on "${item}" (${money(price)}). ${baseline.goalImpact.summary} Tell me honestly—do you need this today, or can it wait 24 hours?`;
+      res.json({
+        reply,
+        audioBase64: null,
+        mimeType: "audio/wav",
+        language,
+        provider: "demo",
+        model: `${SARVAM_MODEL} + ${ACTIVE_SARVAM_TTS_MODEL}`,
+        recommendedAction: baseline.probabilities.buy >= 55 ? "buy" : "wait24h",
+      });
+      return;
+    }
+
+    const systemPrompt = [
+      `You are PAUSE Voice Intervention Agent, a calm, empathetic, concise voice coach talking someone through a live purchase check.`,
+      `Keep every reply strictly under 2-3 short spoken sentences (no markdown, no bullet points, no emojis).`,
+      `Purchase: "${item}" for ${money(price)} (${essential ? "essential" : "non-essential"}).`,
+      `Math context: remaining personal budget after purchase ${money(snapshot.budget.personal - snapshot.actualByBucket.personal - price)}, goal impact: ${baseline.goalImpact.summary}, probabilities buy=${baseline.probabilities.buy}% / pause=${baseline.probabilities.pause}% / 24h cooler=${baseline.probabilities.cooler24h}%.`,
+      buildLanguageSystemInstruction(language),
+    ].join(" ");
+
+    const messages: { role: "system" | "user" | "assistant"; content: string }[] = [
+      { role: "system", content: systemPrompt },
+      ...historyRaw
+        .filter((m: unknown) => m && typeof m === "object")
+        .map((m: { role?: unknown; text?: unknown }) => ({
+          role: m.role === "assistant" ? ("assistant" as const) : ("user" as const),
+          content: typeof m.text === "string" ? m.text.slice(0, 400) : "",
+        }))
+        .filter((m: { content: string }) => m.content.length > 0),
+      {
+        role: "user",
+        content: userMessage || `Help me decide right now whether I should buy "${item}" for ${money(price)}.`,
+      },
+    ];
+
+    let reply = "";
+    let provider: "sarvam" | "gemini" = "sarvam";
+    let model: string = ACTIVE_SARVAM_VOICE_AGENT_MODEL;
+
+    if (client) {
+      try {
+        const completion = await client.chat.completions({
+          model: ACTIVE_SARVAM_VOICE_AGENT_MODEL,
+          messages,
+          max_tokens: 220,
+          temperature: 0.45,
+        });
+        reply = stripThinkAndFences(completion.choices?.[0]?.message?.content ?? "");
+      } catch (err) {
+        console.error("Voice agent conversations model failed, retrying sarvam-105b:", err instanceof Error ? err.name : "unknown");
+        try {
+          const fallback = await client.chat.completions({
+            model: SARVAM_MODEL,
+            messages,
+            max_tokens: 220,
+            temperature: 0.45,
+          });
+          reply = stripThinkAndFences(fallback.choices?.[0]?.message?.content ?? "");
+          model = SARVAM_MODEL;
+        } catch (fallbackErr) {
+          console.error("Voice agent Sarvam fallback failed:", fallbackErr instanceof Error ? fallbackErr.name : "unknown");
+        }
+      }
+    }
+
+    if (!reply && geminiReady) {
+      try {
+        reply = stripThinkAndFences(await generateWithGemini(messages, { maxOutputTokens: 220 }));
+        provider = "gemini";
+        model = getGeminiModel();
+      } catch {
+        // fallback below
+      }
+    }
+
+    if (!reply) {
+      reply = `Let's pause on "${item}" (${money(price)}). ${baseline.nudge}`;
+    }
+
+    const audioBase64 = await synthesizeSafe(reply, client);
+    res.json({
+      reply,
+      audioBase64,
+      mimeType: "audio/wav",
+      language,
+      provider,
+      model: audioBase64 ? `${model} + ${ACTIVE_SARVAM_TTS_MODEL}` : model,
+      recommendedAction:
+        baseline.probabilities.buy >= 60
+          ? "buy"
+          : baseline.probabilities.cooler24h >= 40
+            ? "wait24h"
+            : "skip",
+    });
+  });
+
+  // 11a. Content Studio — List saved Instant Voice Cloning voices from Sarvam workspace
+  app.get("/api/content-studio/voices", async (_req, res) => {
+    const client = getSarvamClient();
+    if (!client) {
+      res.json({ voices: [], configured: false });
+      return;
+    }
+    try {
+      const list = await client.voiceCloning.listVoices({ limit: 20 });
+      const items = Array.isArray(list?.data?.voices) ? list.data.voices : [];
+      const voices = items
+        .map((v) => ({
+          id: String(v.id ?? "").trim(),
+          name: String(v.name ?? "Cloned voice").slice(0, 60),
+          language: typeof v.language === "string" ? v.language : undefined,
+        }))
+        .filter((v) => v.id.length > 0);
+      res.json({ voices, configured: true });
+    } catch {
+      res.json({ voices: [], configured: true });
+    }
+  });
+
+  // 11b. Content Studio — Generate localized motivational audio reminder for 24-Hour Cooler items
+  app.post("/api/content-studio/cooler-nudge", async (req, res) => {
+    const item = typeof req.body?.item === "string" ? req.body.item.trim().slice(0, 120) : "your item";
+    const price = Number(req.body?.price);
+    const validCur = ["MUR", "USD", "EUR", "GBP", "INR", "ZAR"];
+    const currency =
+      typeof req.body?.currency === "string" && validCur.includes(req.body.currency)
+        ? (req.body.currency as "MUR" | "USD" | "EUR" | "GBP" | "INR" | "ZAR")
+        : "MUR";
+    const language = normalizeAppLanguage(req.body?.language);
+    const speaker = normalizeTtsSpeaker(req.body?.speaker);
+    const clonedVoiceId =
+      typeof req.body?.clonedVoiceId === "string" && /^svc-[a-z0-9-]+$/i.test(req.body.clonedVoiceId.trim())
+        ? req.body.clonedVoiceId.trim()
+        : null;
+    const demoMode = Boolean(req.body?.demoMode);
+
+    if (!Number.isFinite(price) || price <= 0) {
+      res.status(400).json({ error: "Provide a valid item price." });
+      return;
+    }
+
+    const fallbackScript = buildDemoCoolerScript(item, price, currency, language);
+    const client = getSarvamClient();
+
+    if (demoMode || !client) {
+      res.json({
+        script: fallbackScript,
+        audioBase64: null,
+        mimeType: "audio/wav",
+        language,
+        speaker,
+        voiceSource: "bulbul",
+        provider: demoMode ? "demo" : "local",
+        model: `${SARVAM_MODEL} + ${ACTIVE_SARVAM_TTS_MODEL}`,
+      });
+      return;
+    }
+
+    let script = fallbackScript;
+    try {
+      const completion = await client.chat.completions({
+        model: SARVAM_MODEL,
+        messages: [
+          {
+            role: "system",
+            content: `Write a warm, punchy 2-sentence motivational audio reminder clip for someone cooling off on an impulse purchase ("${item}", ${formatMoney(price, currency)}) in their 24-hour waiting queue. Plain spoken prose only, no markdown or emojis. ${buildLanguageSystemInstruction(language)}`,
+          },
+          { role: "user", content: "Create the cooling-off reminder voiceover script." },
+        ],
+        max_tokens: 180,
+        temperature: 0.6,
+      });
+      const candidate = stripThinkAndFences(completion.choices?.[0]?.message?.content ?? "");
+      if (candidate.length >= 12) script = candidate;
+    } catch {
+      // keep localized fallback script
+    }
+
+    let audioBase64: string | null = null;
+    let voiceSource: "voice-cloning" | "bulbul" = "bulbul";
+    let usedAudioModel: string = ACTIVE_SARVAM_TTS_MODEL ?? SARVAM_TTS_MODEL;
+
+    // Real Content Studio Instant Voice Cloning path when user selects a saved cloned voice
+    if (clonedVoiceId) {
+      try {
+        const cloneRes = await client.voiceCloning.convert({
+          voice_id: clonedVoiceId,
+          text: cleanTextForSpeech(script, 650),
+          language_code: normalizeVoiceCloningLanguage(language),
+          output_audio_codec: "wav",
+        });
+        const cloned = cloneRes.audio_b64 || cloneRes.audio;
+        if (typeof cloned === "string" && cloned.length > 0) {
+          audioBase64 = cloned;
+          voiceSource = "voice-cloning";
+          usedAudioModel = "voice-cloning";
+        }
+      } catch (err) {
+        console.error("Content Studio voice cloning failed, falling back to Bulbul:", err instanceof Error ? err.name : "unknown");
+      }
+    }
+
+    if (!audioBase64) {
+      try {
+        const ttsRes = await client.textToSpeech.convert({
+          text: cleanTextForSpeech(script, 650),
+          language_code: normalizeTtsLanguage(language),
+          speaker,
+          model: ACTIVE_SARVAM_TTS_MODEL,
+          enable_preprocessing: true,
+          output_audio_codec: "wav",
+        });
+        const first = ttsRes.audios?.[0];
+        if (typeof first === "string" && first.length > 0) {
+          audioBase64 = first;
+          voiceSource = "bulbul";
+          usedAudioModel = ACTIVE_SARVAM_TTS_MODEL ?? SARVAM_TTS_MODEL;
+        }
+      } catch (err) {
+        console.error("Content Studio TTS failed:", err instanceof Error ? err.name : "unknown");
+      }
+    }
+
+    res.json({
+      script,
+      audioBase64,
+      mimeType: "audio/wav",
+      language,
+      speaker: voiceSource === "voice-cloning" ? "Cloned voice" : speaker,
+      voiceSource,
+      provider: "sarvam",
+      model: `${SARVAM_MODEL} + ${usedAudioModel}`,
+    });
+  });
+
+  // 12. Cowork — Weekly Savings Agent multi-step review & one-click action checklist
+  app.post("/api/cowork/checkup", async (req, res) => {
+    const validCur = ["MUR", "USD", "EUR", "GBP", "INR", "ZAR"];
+    const currency =
+      typeof req.body?.currency === "string" && validCur.includes(req.body.currency)
+        ? (req.body.currency as "MUR" | "USD" | "EUR" | "GBP" | "INR" | "ZAR")
+        : "MUR";
+    const language = normalizeAppLanguage(req.body?.language);
+    const demoMode = Boolean(req.body?.demoMode);
+
+    const subscriptions = Array.isArray(req.body?.subscriptions)
+      ? req.body.subscriptions.slice(0, 30).map((s: Record<string, unknown>) => ({
+          id: String(s?.id || ""),
+          name: String(s?.name || "Subscription").slice(0, 60),
+          monthlyCost: Math.max(0, Number(s?.monthlyCost) || 0),
+          active: Boolean(s?.active),
+          usageRating: String(s?.usageRating || "occasional"),
+        }))
+      : [];
+    const goals = Array.isArray(req.body?.goals)
+      ? req.body.goals.slice(0, 20).map((g: Record<string, unknown>) => ({
+          id: String(g?.id || ""),
+          name: String(g?.name || "Savings goal").slice(0, 60),
+          currentAmount: Math.max(0, Number(g?.currentAmount) || 0),
+          targetAmount: Math.max(0, Number(g?.targetAmount) || 0),
+        }))
+      : [];
+
+    const baseline = buildCoworkCheckupBaseline({
+      currency,
+      streakDays: Math.max(0, Number(req.body?.streakDays) || 0),
+      skippedSavingsTotal: Math.max(0, Number(req.body?.skippedSavingsTotal) || 0),
+      skippedCount: Math.max(0, Number(req.body?.skippedCount) || 0),
+      remainingDailyAllowance: Number(req.body?.remainingDailyAllowance) || 0,
+      personalBalance: Number(req.body?.personalBalance) || 0,
+      waitingCount: Math.max(0, Number(req.body?.waitingCount) || 0),
+      subscriptions,
+      goals,
+    });
+
+    const client = getSarvamClient();
+    const geminiReady = isGeminiConfigured();
+
+    if (demoMode || (!client && !geminiReady)) {
+      res.json({
+        ...baseline,
+        provider: demoMode ? "demo" : "local",
+        model: `${SARVAM_MODEL} + ${ACTIVE_SARVAM_PRISM_MODEL}`,
+      });
+      return;
+    }
+
+    const requestedTfModel = normalizeTokenFactoryModel(
+      req.body?.tokenFactoryModel ?? ACTIVE_SARVAM_TOKEN_FACTORY_MODEL
+    );
+
+    let summary = baseline.summary;
+    let provider: "sarvam" | "gemini" = "sarvam";
+    let model: string = `token-factory:${requestedTfModel}`;
+
+    const prompt = [
+      `Summarize this weekly personal savings checkup in 2 crisp, encouraging sentences. No markdown or bullets.`,
+      `Audit findings: ${baseline.steps.map((s) => `${s.label}: ${s.detail}`).join(" | ")}`,
+      `Potential monthly savings: ${formatMoney(baseline.potentialMonthlySavings, currency)}.`,
+      buildLanguageSystemInstruction(language),
+    ].join(" ");
+
+    if (client) {
+      let gotSarvam = false;
+      // Primary: Sarvam Token Factory (/v2/chat/completions)
+      try {
+        const tfRes = await client.chat.completionsV2({
+          model: requestedTfModel,
+          messages: [
+            { role: "system", content: prompt },
+            { role: "user", content: "Write the concise weekly agent summary." },
+          ],
+          max_tokens: 220,
+          temperature: 0.4,
+        });
+        const content = tfRes.choices?.[0]?.message?.content;
+        const candidate = stripThinkAndFences(typeof content === "string" ? content : "");
+        if (candidate.length >= 16) {
+          summary = candidate;
+          model = `token-factory:${requestedTfModel}`;
+          gotSarvam = true;
+        }
+      } catch (tfErr) {
+        console.error("Token Factory V2 failed, retrying sarvam-105b:", tfErr instanceof Error ? tfErr.name : "unknown");
+      }
+
+      // Secondary Sarvam fallback: sarvam-105b
+      if (!gotSarvam) {
+        try {
+          const completion = await client.chat.completions({
+            model: SARVAM_MODEL,
+            messages: [
+              { role: "system", content: prompt },
+              { role: "user", content: "Write the concise weekly agent summary." },
+            ],
+            max_tokens: 180,
+            temperature: 0.4,
+          });
+          const candidate = stripThinkAndFences(completion.choices?.[0]?.message?.content ?? "");
+          if (candidate.length >= 16) {
+            summary = candidate;
+            model = SARVAM_MODEL;
+            gotSarvam = true;
+          }
+        } catch (err) {
+          console.error("Cowork checkup Sarvam failed:", err instanceof Error ? err.name : "unknown");
+        }
+      }
+
+      if (!gotSarvam && geminiReady) {
+        try {
+          const candidate = stripThinkAndFences(
+            await generateWithGemini(
+              [
+                { role: "system", content: prompt },
+                { role: "user", content: "Write the concise weekly agent summary." },
+              ],
+              { maxOutputTokens: 180 }
+            )
+          );
+          if (candidate.length >= 16) {
+            summary = candidate;
+            provider = "gemini";
+            model = getGeminiModel();
+          }
+        } catch {
+          // keep deterministic baseline summary
+        }
+      }
+    } else if (geminiReady) {
+      try {
+        const candidate = stripThinkAndFences(
+          await generateWithGemini(
+            [
+              { role: "system", content: prompt },
+              { role: "user", content: "Write the concise weekly agent summary." },
+            ],
+            { maxOutputTokens: 180 }
+          )
+        );
+        if (candidate.length >= 16) {
+          summary = candidate;
+          provider = "gemini";
+          model = getGeminiModel();
+        }
+      } catch {
+        // keep deterministic baseline summary
+      }
+    }
+
+    res.json({
+      ...baseline,
+      summary,
+      provider,
+      model: provider === "sarvam" ? `${model} + ${ACTIVE_SARVAM_PRISM_MODEL}` : model,
+    });
   });
 
   // Never send internal paths or parser details back to the client on /api errors

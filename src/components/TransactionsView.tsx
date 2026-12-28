@@ -1,5 +1,7 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import { Plus, Pencil, Trash2, Search, X, Sparkles, ScanLine } from 'lucide-react';
+import { getUiCopy } from '../../shared/i18n.ts';
+import type { AppLanguageCode } from '../../shared/languages.ts';
 import {
   EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
@@ -9,6 +11,7 @@ import {
   type CurrencyCode,
   type DebitAccount,
   type PaymentMethod,
+  type ScannedReceipt,
   type Transaction,
   type TransactionCategory,
   type TransactionType,
@@ -22,6 +25,8 @@ import {
   getTodayISO,
   hasCustomTransactionSplit,
 } from '../../shared/finance.ts';
+import { DocumentParseButton } from './DocumentParseButton.tsx';
+import { QuickTranslateAction } from './QuickTranslateAction.tsx';
 
 interface TransactionsViewProps {
   transactions: Transaction[];
@@ -39,6 +44,8 @@ interface TransactionsViewProps {
   onDeleteTransaction: (id: string) => void;
   onOpenCoach: () => void;
   onOpenScanReceipt?: () => void;
+  language?: AppLanguageCode;
+  demoMode?: boolean;
 }
 
 export function TransactionsView({
@@ -53,6 +60,8 @@ export function TransactionsView({
   onDeleteTransaction,
   onOpenCoach,
   onOpenScanReceipt,
+  language = 'en-IN',
+  demoMode = false,
 }: TransactionsViewProps) {
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<'all' | TransactionType>('all');
@@ -92,6 +101,19 @@ export function TransactionsView({
     setCustomSav(String(pcts.savingsPct));
     setCustomPer(String(pcts.personalPct));
     setCustomEm(String(pcts.emergencyPct));
+    setFormError(null);
+    onOpenAddModal();
+  }
+
+  function openFromParsedDocument(doc: ScannedReceipt) {
+    setEditing(null);
+    setTxType('expense');
+    setCategory(EXPENSE_CATEGORIES.includes(doc.category) ? doc.category : 'Other');
+    setAmount(doc.amount > 0 ? String(doc.amount) : '');
+    setDescription((doc.description || doc.merchant || '').slice(0, 160));
+    setDate(/^\d{4}-\d{2}-\d{2}$/.test(doc.date) ? doc.date : getTodayISO());
+    setPaymentMethod(PAYMENT_METHODS.includes(doc.paymentMethod) ? doc.paymentMethod : 'Card');
+    setDebitAccount('personal');
     setFormError(null);
     onOpenAddModal();
   }
@@ -218,12 +240,19 @@ export function TransactionsView({
       {/* Action header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold text-ink tracking-tight">Transactions</h1>
+          <h1 className="font-display text-2xl font-bold text-ink tracking-tight">
+            {getUiCopy(language).pages.transactions.title}
+          </h1>
           <p className="text-sm text-ink-secondary">
-            Track income and expenses across Cash, Bank transfer, and Card.
+            {getUiCopy(language).pages.transactions.subtitle}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <DocumentParseButton
+            currency={currency}
+            demoMode={demoMode}
+            onParsedReview={openFromParsedDocument}
+          />
           {onOpenScanReceipt && (
             <button
               type="button"
@@ -371,6 +400,12 @@ export function TransactionsView({
                           >
                             {isIncome ? 'Income' : 'Expense'}
                           </span>
+                          <QuickTranslateAction
+                            text={tx.description}
+                            language={language}
+                            demoMode={demoMode}
+                            compact
+                          />
                         </div>
                         <p className="sm:hidden text-xs text-ink-muted">
                           {tx.category} · {tx.paymentMethod}

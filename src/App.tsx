@@ -19,7 +19,18 @@ import {
   Sun,
   Landmark,
   ScanLine,
+  BookOpen,
+  Globe,
 } from 'lucide-react';
+import { APP_LANGUAGES, type AppLanguageCode } from '../shared/languages.ts';
+import { getUiCopy } from '../shared/i18n.ts';
+import { fetchServerHealth, type ServerHealth } from './utils/api.ts';
+import {
+  getSavedBulbulPrefs,
+  getSavedDemoMode,
+  saveBulbulPrefs,
+  saveDemoMode,
+} from './utils/tts.ts';
 import { auth } from './firebase.ts';
 import type {
   AIInsight,
@@ -68,8 +79,11 @@ import { SubscriptionsView } from './components/SubscriptionsView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { BankView, appendDismissedBankIds } from './components/BankView.tsx';
 import { ReceiptScannerModal } from './components/ReceiptScannerModal.tsx';
+import { HowToUseView } from './components/HowToUseView.tsx';
+import { OnboardingSetupView, type OnboardingSetupPayload } from './components/OnboardingSetupView.tsx';
 
 const NAV_ITEMS: { id: SectionId; label: string; shortLabel: string; icon: typeof LayoutDashboard }[] = [
+  { id: 'guide', label: 'How to Use', shortLabel: 'Guide', icon: BookOpen },
   { id: 'dashboard', label: 'Dashboard', shortLabel: 'Home', icon: LayoutDashboard },
   { id: 'transactions', label: 'Transactions', shortLabel: 'Ledger', icon: ArrowLeftRight },
   { id: 'bank', label: 'Bank account', shortLabel: 'Bank', icon: Landmark },
@@ -101,6 +115,9 @@ export default function App() {
       return 'light';
     }
   });
+  const [language, setLanguage] = useState<AppLanguageCode>(() => getSavedBulbulPrefs().languageCode);
+  const [demoMode, setDemoMode] = useState<boolean>(() => getSavedDemoMode());
+  const [health, setHealth] = useState<ServerHealth | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -110,6 +127,20 @@ export default function App() {
       // ignore storage errors
     }
   }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchServerHealth().then((data) => {
+      if (active && data) setHealth(data);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const toastRef = useRef<number | null>(null);
   const metaTimerRef = useRef<number | null>(null);
@@ -189,6 +220,18 @@ export default function App() {
     toastRef.current = window.setTimeout(() => setToast(null), 3200);
   }
 
+  function handleChangeLanguage(next: AppLanguageCode) {
+    setLanguage(next);
+    const { speaker } = getSavedBulbulPrefs();
+    saveBulbulPrefs(next, speaker);
+  }
+
+  function handleChangeDemoMode(enabled: boolean) {
+    setDemoMode(enabled);
+    saveDemoMode(enabled);
+    showToast(enabled ? 'Sample Demo Preview enabled.' : 'Switched to live AI backend.');
+  }
+
   function scheduleMetaSync(next: PauseState) {
     const uid = user?.uid;
     if (!uid || hydratedUidRef.current !== uid) return;
@@ -266,6 +309,46 @@ export default function App() {
         showToast('Could not save numbers to your account. Please try again.');
       });
     }
+  }
+
+  async function handleCompleteOnboarding(payload: OnboardingSetupPayload) {
+    const uid = user?.uid;
+    const cleanIncome = Math.max(0, Number.isFinite(payload.monthlyIncome) ? payload.monthlyIncome : 0);
+    const cleanBalance = Math.max(0, Number.isFinite(payload.startingBalance) ? payload.startingBalance : 0);
+    const cleanSavings = Math.max(0, Number.isFinite(payload.startingSavings) ? payload.startingSavings : 0);
+    const cleanEmergency = Math.max(0, Number.isFinite(payload.startingEmergency) ? payload.startingEmergency : 0);
+
+    const next: PauseState = {
+      ...state,
+      currency: payload.currency,
+      onboardingCompleted: true,
+      budget: {
+        ...state.budget,
+        startingBalance: cleanBalance,
+        startingSavings: cleanSavings,
+        startingEmergency: cleanEmergency,
+        monthlyIncome: cleanIncome,
+        splitMonthlyIncome: payload.splitMonthlyIncome,
+        personalPct: Math.min(100, Math.max(0, Math.round(payload.personalPct))),
+        savingsPct: Math.min(100, Math.max(0, Math.round(payload.savingsPct))),
+        emergencyPct: Math.min(100, Math.max(0, Math.round(payload.emergencyPct))),
+        essentialsPct: 0,
+        incomeSources:
+          cleanIncome > 0
+            ? [{ id: 'inc-main', name: 'Monthly income', amount: cleanIncome, frequency: 'monthly' }]
+            : [],
+      },
+      updatedAt: Date.now(),
+    };
+
+    if (metaTimerRef.current) window.clearTimeout(metaTimerRef.current);
+    if (uid && hydratedUidRef.current === uid) {
+      await saveWorkspaceMeta(uid, next);
+    }
+
+    setState(next);
+    setSection('dashboard');
+    showToast('Setup complete! Welcome to PAUSE.');
   }
 
   function handleSaveTransaction(tx: Transaction, isEdit: boolean) {
@@ -971,7 +1054,11 @@ export default function App() {
   }
 
   async function handleResetEmpty() {
-    const empty = { ...createEmptyState(), currency: state.currency };
+    const empty: PauseState = {
+      ...createEmptyState(),
+      currency: state.currency,
+      onboardingCompleted: false,
+    };
     const txIds = state.transactions.map((t) => t.id);
     const goalIds = state.goals.map((g) => g.id);
     const subIds = state.subscriptions.map((s) => s.id);
@@ -983,8 +1070,9 @@ export default function App() {
       try {
         await clearUserWorkspaceCloud(user.uid, empty, txIds, goalIds, subIds, waitIds);
         writeSweepHistory(user.uid, []);
+        setSection('dashboard');
         setState(empty);
-        showToast('Your account has been cleared.');
+        showToast('Your account has been cleared. Let’s set up PAUSE again.');
       } catch {
         showToast('Could not clear your account right now. Please try again.');
       }
@@ -992,8 +1080,9 @@ export default function App() {
     }
 
     writeSweepHistory(user?.uid, []);
+    setSection('dashboard');
     setState(empty);
-    showToast('Your account has been cleared.');
+    showToast('Your account has been cleared. Let’s set up PAUSE again.');
   }
 
   async function handleSignOut() {
@@ -1059,8 +1148,23 @@ export default function App() {
     );
   }
 
-  const activeNavLabel = NAV_ITEMS.find((n) => n.id === section)?.label ?? 'Dashboard';
-  const mobilePrimary: SectionId[] = ['dashboard', 'transactions', 'coach', 'buy'];
+  // Gate 5: One-time onboarding setup for brand-new users (disappears permanently after completion)
+  if (state.onboardingCompleted !== true) {
+    return (
+      <OnboardingSetupView
+        initialCurrency={state.currency}
+        userName={user.displayName}
+        theme={theme}
+        onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+        onComplete={handleCompleteOnboarding}
+        onSignOut={() => void handleSignOut()}
+      />
+    );
+  }
+
+  const ui = getUiCopy(language);
+  const activeNavLabel = ui.nav[section].label;
+  const mobilePrimary: SectionId[] = ['guide', 'dashboard', 'transactions', 'coach', 'buy'];
 
   return (
     <div className="min-h-dvh flex bg-canvas text-ink">
@@ -1093,7 +1197,7 @@ export default function App() {
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                <span className="truncate">{ui.nav[item.id].label}</span>
                 {showCount && (
                   <span className="ml-auto text-xs tabular-nums opacity-90">
                     {state.waiting.length}
@@ -1143,11 +1247,42 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {(demoMode || (health && !health.sarvamConfigured && !health.geminiConfigured)) && (
+                <button
+                  type="button"
+                  onClick={() => handleChangeDemoMode(!demoMode)}
+                  title="Toggle Sample Demo Preview for AI features"
+                  className={`min-h-[40px] px-2.5 sm:px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    demoMode
+                      ? 'border-amber-brand bg-amber-soft text-amber-text'
+                      : 'border-line bg-surface hover:bg-surface-muted text-ink-secondary hover:text-ink'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">{demoMode ? ui.header.demoPreviewOn : ui.header.demoPreview}</span>
+                  <span className="md:hidden">{demoMode ? ui.header.demoShort : ui.header.tryDemoShort}</span>
+                </button>
+              )}
+              <div className="relative inline-flex items-center">
+                <Globe className="w-3.5 h-3.5 text-ink-muted pointer-events-none absolute left-2.5" />
+                <select
+                  aria-label="Select AI & Voice language"
+                  value={language}
+                  onChange={(e) => handleChangeLanguage(e.target.value as AppLanguageCode)}
+                  className="min-h-[40px] pl-7 pr-2 rounded-xl border border-line bg-surface hover:bg-surface-muted text-xs font-medium text-ink max-w-[116px] sm:max-w-[152px] focus:outline-none focus:border-emerald-brand cursor-pointer"
+                >
+                  {APP_LANGUAGES.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.nativeLabel}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <button
                 type="button"
                 onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-                aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-                title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                aria-label={theme === 'dark' ? ui.header.lightMode : ui.header.darkMode}
+                title={theme === 'dark' ? ui.header.lightMode : ui.header.darkMode}
                 className="min-h-[40px] min-w-[40px] rounded-xl border border-line bg-surface hover:bg-surface-muted text-ink-secondary hover:text-ink inline-flex items-center justify-center transition-colors cursor-pointer"
               >
                 {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -1155,13 +1290,13 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowScanReceiptModal(true)}
-                aria-label="Scan receipt"
-                title="Scan receipt photo"
+                aria-label={ui.header.scanReceipt}
+                title={ui.header.scanReceipt}
                 className="min-h-[40px] px-3 sm:px-3.5 rounded-xl border border-line bg-surface hover:border-emerald-brand text-ink text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
               >
                 <ScanLine className="w-4 h-4 text-emerald-brand" />
-                <span className="hidden sm:inline">Scan receipt</span>
-                <span className="sm:hidden">Scan</span>
+                <span className="hidden sm:inline">{ui.header.scanReceipt}</span>
+                <span className="sm:hidden">{ui.header.scanShort}</span>
               </button>
               <button
                 type="button"
@@ -1172,7 +1307,7 @@ export default function App() {
                 className="min-h-[40px] px-3.5 sm:px-4 rounded-xl bg-emerald-brand hover:bg-emerald-hover text-white text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
-                <span>Add transaction</span>
+                <span>{ui.header.addTransaction}</span>
               </button>
             </div>
           </div>
@@ -1184,6 +1319,8 @@ export default function App() {
               state={state}
               finances={finances}
               snapshot={snapshot}
+              language={language}
+              demoMode={demoMode}
               onNavigate={setSection}
               onOpenAddTx={() => {
                 setSection('transactions');
@@ -1213,6 +1350,8 @@ export default function App() {
                 emergency: finances.emergencyBalance,
               }}
               currency={state.currency}
+              language={language}
+              demoMode={demoMode}
               showAddModal={showAddTxModal}
               onOpenAddModal={() => setShowAddTxModal(true)}
               onCloseAddModal={() => setShowAddTxModal(false)}
@@ -1227,6 +1366,7 @@ export default function App() {
             <BankView
               userId={user.uid}
               currency={state.currency}
+              language={language}
               existingTransactions={state.transactions}
               onImportTransactions={handleImportBankTransactions}
               onGoSettings={() => setSection('settings')}
@@ -1238,6 +1378,7 @@ export default function App() {
               budget={state.budget}
               finances={finances}
               currency={state.currency}
+              language={language}
               onChangeBudget={handleBudgetChange}
             />
           )}
@@ -1248,6 +1389,7 @@ export default function App() {
               gamification={state.gamification}
               finances={finances}
               currency={state.currency}
+              language={language}
               onSaveGoal={handleSaveGoal}
               onDeleteGoal={handleDeleteGoal}
               onToggleChallenge={handleToggleChallenge}
@@ -1259,6 +1401,9 @@ export default function App() {
             <AICoachView
               userId={user.uid}
               snapshot={snapshot}
+              language={language}
+              onChangeLanguage={handleChangeLanguage}
+              demoMode={demoMode}
               prefillPrompt={coachPrefill}
               onClearPrefill={() => setCoachPrefill(null)}
               initialChatId={coachInitialChatId}
@@ -1275,6 +1420,8 @@ export default function App() {
               snapshot={snapshot}
               currency={state.currency}
               waiting={state.waiting}
+              language={language}
+              demoMode={demoMode}
               onSkipAndSave={handleSkipAndSave}
               onAddToWaiting={handleAddToWaiting}
               onBuyNow={handleBuyNow}
@@ -1291,21 +1438,49 @@ export default function App() {
               subscriptions={state.subscriptions}
               finances={finances}
               currency={state.currency}
+              language={language}
               onSaveSubscription={handleSaveSubscription}
               onDeleteSubscription={handleDeleteSubscription}
             />
           )}
 
+          {section === 'guide' && <HowToUseView language={language} />}
+
           {section === 'settings' && (
             <SettingsView
               state={state}
               theme={theme}
+              language={language}
+              demoMode={demoMode}
+              health={health}
               userEmail={user.email}
               userName={user.displayName}
               onChangeTheme={setTheme}
               onChangeCurrency={handleChangeCurrency}
+              onChangeLanguage={handleChangeLanguage}
+              onChangeDemoMode={handleChangeDemoMode}
               onResetEmpty={() => void handleResetEmpty()}
               onSignOut={() => void handleSignOut()}
+              finances={snapshot}
+              onPauseSubscription={(subId) => {
+                const target = state.subscriptions.find((s) => s.id === subId);
+                if (!target) return;
+                handleSaveSubscription({ ...target, active: false }, true);
+                showToast(`Paused subscription: ${target.name}`);
+              }}
+              onBoostGoal={(goalId, amount) => {
+                const target = state.goals.find((g) => g.id === goalId);
+                if (!target) return;
+                handleSaveGoal(
+                  { ...target, currentAmount: Math.round((target.currentAmount + amount) * 100) / 100 },
+                  true
+                );
+                showToast(`Added ${formatMoney(amount, state.currency)} to ${target.name}`);
+              }}
+              onSweepAllowance={(amount) => {
+                handleSweepUnused(amount);
+                showToast(`Moved ${formatMoney(amount, state.currency)} to Savings`);
+              }}
             />
           )}
         </main>
@@ -1343,7 +1518,7 @@ export default function App() {
         aria-label="Mobile navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-surface/95 backdrop-blur-md border-t border-line pb-safe"
       >
-        <div className="grid grid-cols-5 h-14 items-center">
+        <div className="grid grid-cols-6 h-14 items-center">
           {mobilePrimary.map((id) => {
             const item = NAV_ITEMS.find((n) => n.id === id)!;
             const Icon = item.icon;
@@ -1361,7 +1536,7 @@ export default function App() {
                 }`}
               >
                 <Icon className="w-5 h-5" strokeWidth={active ? 2.2 : 1.8} />
-                <span className="text-[10px] font-medium leading-none">{item.shortLabel}</span>
+                <span className="text-[10px] font-medium leading-none">{ui.nav[id].short}</span>
               </button>
             );
           })}
@@ -1373,7 +1548,7 @@ export default function App() {
             }`}
           >
             <MoreHorizontal className="w-5 h-5" />
-            <span className="text-[10px] font-medium leading-none">More</span>
+            <span className="text-[10px] font-medium leading-none">{ui.nav.more}</span>
           </button>
         </div>
       </nav>
@@ -1392,7 +1567,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-3 border-b border-line">
-              <span className="font-display text-base font-bold text-ink">More in PAUSE</span>
+              <span className="font-display text-base font-bold text-ink">{ui.nav.moreTitle}</span>
               <button
                 type="button"
                 onClick={() => setMobileMoreOpen(false)}
@@ -1419,10 +1594,26 @@ export default function App() {
                   }`}
                 >
                   <Icon className="w-5 h-5" />
-                  <span>{item.label}</span>
+                  <span>{ui.nav[id].label}</span>
                 </button>
               );
             })}
+            <button
+              type="button"
+              onClick={() => {
+                setSection('settings');
+                setMobileMoreOpen(false);
+                window.setTimeout(() => {
+                  document
+                    .getElementById('weekly-savings-agent')
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }, 120);
+              }}
+              className="w-full min-h-[48px] px-4 rounded-xl flex items-center gap-3 text-sm font-medium text-emerald-text bg-emerald-soft/60 hover:bg-emerald-soft cursor-pointer"
+            >
+              <Sparkles className="w-5 h-5" />
+              <span>Weekly Savings Checkup</span>
+            </button>
           </div>
         </div>
       )}

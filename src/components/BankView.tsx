@@ -8,6 +8,8 @@ import {
   Unlink,
   AlertTriangle,
 } from 'lucide-react';
+import { getUiCopy } from '../../shared/i18n.ts';
+import type { AppLanguageCode } from '../../shared/languages.ts';
 import {
   prepareBankReview,
   type BankInstitution,
@@ -30,6 +32,7 @@ interface BankViewProps {
   existingTransactions: Transaction[];
   onImportTransactions: (transactions: Transaction[]) => void;
   onGoSettings: () => void;
+  language?: AppLanguageCode;
 }
 
 function getLinkKey(uid: string) {
@@ -97,6 +100,7 @@ export function BankView({
   existingTransactions,
   onImportTransactions,
   onGoSettings,
+  language = 'en-IN',
 }: BankViewProps) {
   const [link, setLink] = useState<StoredBankLink | null>(() => readStoredLink(userId));
   const [institutions, setInstitutions] = useState<BankInstitution[]>([]);
@@ -219,9 +223,11 @@ export function BankView({
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="font-display text-2xl font-bold text-ink tracking-tight">Bank account</h1>
+        <h1 className="font-display text-2xl font-bold text-ink tracking-tight">
+          {getUiCopy(language).pages.bank.title}
+        </h1>
         <p className="text-sm text-ink-secondary">
-          Bring in card and account payments instead of typing them one by one.
+          {getUiCopy(language).pages.bank.subtitle}
         </p>
       </div>
 

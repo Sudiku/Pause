@@ -24,6 +24,9 @@ export function loadLocalState(): PauseState {
         startingSavings: typeof parsed.budget.startingSavings === 'number' && Number.isFinite(parsed.budget.startingSavings)
           ? Math.max(0, parsed.budget.startingSavings)
           : 0,
+        startingEmergency: typeof parsed.budget.startingEmergency === 'number' && Number.isFinite(parsed.budget.startingEmergency)
+          ? Math.max(0, parsed.budget.startingEmergency)
+          : 0,
         splitMonthlyIncome: typeof parsed.budget.splitMonthlyIncome === 'boolean' ? parsed.budget.splitMonthlyIncome : false,
         incomeSources: Array.isArray(parsed.budget.incomeSources) ? parsed.budget.incomeSources : [],
       },
@@ -41,6 +44,8 @@ export function loadLocalState(): PauseState {
           }
         : base.gamification,
       savedInsights: Array.isArray(parsed.savedInsights) ? parsed.savedInsights : [],
+      onboardingCompleted:
+        typeof parsed.onboardingCompleted === 'boolean' ? parsed.onboardingCompleted : undefined,
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
     };
   } catch {

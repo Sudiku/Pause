@@ -10,6 +10,7 @@
         "isDemoMode": { "type": "boolean" },
         "startingBalance": { "type": "number" },
         "startingSavings": { "type": "number" },
+        "startingEmergency": { "type": "number" },
         "monthlyIncome": { "type": "number" },
         "splitMonthlyIncome": { "type": "boolean" },
         "savingsPct": { "type": "number" },
@@ -24,6 +25,7 @@
         "lastCheckInDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
         "skippedSavingsTotal": { "type": "number" },
         "skippedCount": { "type": "number" },
+        "onboardingCompleted": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

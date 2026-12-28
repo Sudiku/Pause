@@ -15,7 +15,10 @@ import {
   FileSpreadsheet,
   AudioLines,
   Volume2,
+  RotateCcw,
 } from 'lucide-react';
+import type { AppLanguageCode } from '../../shared/languages.ts';
+import { getUiCopy } from '../../shared/i18n.ts';
 import type {
   ChatMessage,
   CoachAction,
@@ -23,6 +26,7 @@ import type {
   DebitAccount,
   FinancialSnapshotPayload,
 } from '../types.ts';
+import { formatProviderAttribution } from '../utils/api.ts';
 import { formatMoney } from '../utils/finance.ts';
 import {
   shouldAutoApplyCoachAction,
@@ -34,8 +38,11 @@ import {
   upsertCoachChatCloud,
 } from '../utils/firestoreSync.ts';
 import { CoachActionCards } from './CoachActionCards.tsx';
+import { QuickTranslateAction } from './QuickTranslateAction.tsx';
 import { parseSpreadsheetFile } from '../utils/spreadsheetImport.ts';
 import {
+  isBrowserSpeechRecognitionSupported,
+  startBrowserSpeechFallback,
   startLiveDictation,
   transcribeLongAudioFile,
   type LiveDictationSession,
@@ -54,6 +61,9 @@ import {
 interface AICoachViewProps {
   userId: string;
   snapshot: FinancialSnapshotPayload;
+  language?: AppLanguageCode;
+  onChangeLanguage?: (lang: AppLanguageCode) => void;
+  demoMode?: boolean;
   prefillPrompt?: string | null;
   onClearPrefill?: () => void;
   initialChatId?: string | null;
@@ -226,6 +236,9 @@ function FormattedMessage({ text }: { text: string }) {
 export function AICoachView({
   userId,
   snapshot,
+  language,
+  onChangeLanguage,
+  demoMode = false,
   prefillPrompt,
   onClearPrefill,
   initialChatId,
@@ -271,11 +284,21 @@ export function AICoachView({
   const [transcribing, setTranscribing] = useState(false);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [voiceFallbackAvailable, setVoiceFallbackAvailable] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  const [ttsLang, setTtsLang] = useState<BulbulLanguageCode>(() => getSavedBulbulPrefs().languageCode);
+  const [ttsLang, setTtsLang] = useState<BulbulLanguageCode>(
+    () => language ?? getSavedBulbulPrefs().languageCode
+  );
   const [ttsSpeaker, setTtsSpeaker] = useState<BulbulSpeakerId>(() => getSavedBulbulPrefs().speaker);
   const [ttsLoadingId, setTtsLoadingId] = useState<string | null>(null);
   const [ttsPlayingId, setTtsPlayingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (language && language !== ttsLang) {
+      setTtsLang(language);
+    }
+  }, [language, ttsLang]);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const prefillHandledRef = useRef<string | null>(null);
@@ -388,7 +411,7 @@ export function AICoachView({
     }
   }
 
-  async function toggleVoiceRecording() {
+  async function toggleVoiceRecording(useBrowserFallback = false) {
     if (loading || (transcribing && !recording)) return;
 
     if (recording) {
@@ -407,17 +430,36 @@ export function AICoachView({
     }
 
     setError(null);
+    setNotice(null);
+    setVoiceFallbackAvailable(false);
     try {
-      const session = await startLiveDictation({
-        languageCode: ttsLang === 'en-IN' ? 'auto' : ttsLang,
-        onChunkTranscript: (chunk) => {
-          setInput((prev) => (prev.trim() ? `${prev.trim()} ${chunk}` : chunk).slice(0, 800));
-        },
-        onChunkPending: setTranscribing,
-        onError: (msg) => setError(msg),
-      });
+      const session = useBrowserFallback
+        ? startBrowserSpeechFallback({
+            languageCode: ttsLang,
+            onChunkTranscript: (chunk) => {
+              setInput((prev) => (prev.trim() ? `${prev.trim()} ${chunk}` : chunk).slice(0, 800));
+            },
+            onError: (msg) => setError(msg),
+            onEnded: () => setRecording(false),
+          })
+        : await startLiveDictation({
+            languageCode: ttsLang === 'en-IN' ? 'auto' : ttsLang,
+            demoMode,
+            onChunkTranscript: (chunk) => {
+              setInput((prev) => (prev.trim() ? `${prev.trim()} ${chunk}` : chunk).slice(0, 800));
+            },
+            onChunkPending: setTranscribing,
+            onError: (msg) => {
+              setError(msg);
+              setVoiceFallbackAvailable(isBrowserSpeechRecognitionSupported());
+            },
+            onEnded: () => setRecording(false),
+          });
       dictationRef.current = session;
       setRecording(true);
+      if (useBrowserFallback || demoMode) {
+        setNotice('Using browser speech input fallback.');
+      }
     } catch (err) {
       dictationRef.current = null;
       setRecording(false);
@@ -426,6 +468,7 @@ export function AICoachView({
           ? err.message
           : 'Microphone permission was denied or no microphone was found.'
       );
+      setVoiceFallbackAvailable(isBrowserSpeechRecognitionSupported());
     }
   }
 
@@ -435,6 +478,7 @@ export function AICoachView({
     if (!file || loading || transcribing || recording) return;
 
     setError(null);
+    setNotice(null);
     setTranscribing(true);
     try {
       const res = await transcribeLongAudioFile(file, ttsLang === 'en-IN' ? 'auto' : ttsLang);
@@ -443,6 +487,7 @@ export function AICoachView({
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to transcribe audio recording.');
+      setVoiceFallbackAvailable(isBrowserSpeechRecognitionSupported());
     } finally {
       setTranscribing(false);
     }
@@ -455,17 +500,22 @@ export function AICoachView({
       return;
     }
     setError(null);
+    setNotice(null);
     setTtsLoadingId(messageId);
     try {
-      await speakWithBulbul({
+      const spoken = await speakWithBulbul({
         text,
         languageCode: ttsLang,
         speaker: ttsSpeaker,
+        demoMode,
         onStopOrEnd: () => {
           setTtsPlayingId((curr) => (curr === messageId ? null : curr));
         },
       });
       setTtsPlayingId(messageId);
+      if (spoken.warning) {
+        setNotice(spoken.warning);
+      }
     } catch (err) {
       setTtsPlayingId(null);
       setError(err instanceof Error ? err.message : 'Unable to play Sarvam Bulbul voice.');
@@ -599,6 +649,7 @@ export function AICoachView({
     setChats((prev) => [optimisticThread, ...prev.filter((c) => c.id !== threadId)]);
     setInput('');
     setError(null);
+    setNotice(null);
     setStreamingText('');
     setStreamingActions([]);
     setStreamPhase('writing');
@@ -612,6 +663,8 @@ export function AICoachView({
         snapshot,
         message: trimmed,
         history: priorPersisted,
+        language: ttsLang,
+        demoMode,
         signal: controller.signal,
         onStatus: setStreamPhase,
         onDelta: setStreamingText,
@@ -631,6 +684,8 @@ export function AICoachView({
         role: 'assistant',
         text: result.reply,
         timestamp: Date.now(),
+        provider: result.provider,
+        model: result.model,
         ...(processedActions.length > 0 ? { actions: processedActions } : {}),
       };
 
@@ -762,10 +817,10 @@ export function AICoachView({
       <div className="flex items-start justify-between gap-3 shrink-0">
         <div className="min-w-0">
           <h1 className="font-display text-2xl font-bold text-ink tracking-tight">
-            AI Financial Coach
+            {getUiCopy(language).coach.title}
           </h1>
           <p className="text-sm text-ink-secondary">
-            Log or edit transactions right in chat and pick which account to debit from.
+            {getUiCopy(language).coach.subtitle}
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -824,6 +879,7 @@ export function AICoachView({
                       const next = e.target.value as BulbulLanguageCode;
                       setTtsLang(next);
                       saveBulbulPrefs(next, ttsSpeaker);
+                      onChangeLanguage?.(next);
                     }}
                     className="min-h-[28px] px-2 rounded-lg bg-surface border border-line text-[11px] font-medium text-ink focus:border-emerald-brand"
                   >
@@ -884,9 +940,14 @@ export function AICoachView({
                   {m.role === 'assistant' ? (
                     <>
                       <div className="flex items-start justify-between gap-3 mb-1.5">
-                        <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-text pt-0.5">
+                        <span className="inline-flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-emerald-text pt-0.5">
                           <Sparkles className="w-3 h-3" />
-                          PAUSE Coach
+                          <span>PAUSE Coach</span>
+                          {formatProviderAttribution(m.provider, m.model) && (
+                            <span className="text-[10px] font-normal text-ink-muted">
+                              · {formatProviderAttribution(m.provider, m.model)}
+                            </span>
+                          )}
                         </span>
                         <div className="flex flex-col items-end gap-0.5 shrink-0">
                           <button
@@ -904,7 +965,7 @@ export function AICoachView({
                             ) : (
                               <Volume2 className="w-3 h-3 text-emerald-brand" />
                             )}
-                            <span>{ttsPlayingId === m.id ? 'Stop' : 'Listen'}</span>
+                            <span>{ttsPlayingId === m.id ? getUiCopy(language).buy.stop : getUiCopy(language).buy.listen}</span>
                           </button>
                           <span className="text-[9px] text-ink-muted leading-none">
                             Bulbul · Sarvam TTS
@@ -912,6 +973,14 @@ export function AICoachView({
                         </div>
                       </div>
                       <FormattedMessage text={m.text} />
+                      <div className="mt-2 pt-2 border-t border-line/60 flex items-center justify-between gap-2">
+                        <QuickTranslateAction
+                          text={m.text}
+                          language={language ?? 'en-IN'}
+                          demoMode={demoMode}
+                          compact
+                        />
+                      </div>
                       {m.actions && (
                         <CoachActionCards
                           messageId={m.id}
@@ -986,12 +1055,37 @@ export function AICoachView({
               </div>
             )}
 
+            {notice && (
+              <div className="rounded-xl bg-surface-muted border border-line px-4 py-2.5 text-xs text-ink-secondary">
+                {notice}
+              </div>
+            )}
+
             {error && (
               <div
                 role="alert"
-                className="rounded-xl bg-crimson-soft border border-crimson-brand/30 px-4 py-3 text-sm text-crimson-text"
+                className="rounded-xl bg-crimson-soft border border-crimson-brand/30 px-4 py-3 text-sm text-crimson-text flex flex-wrap items-center justify-between gap-2"
               >
-                {error}
+                <span>{error}</span>
+                <div className="flex items-center gap-2 text-xs">
+                  {voiceFallbackAvailable && (
+                    <button
+                      type="button"
+                      onClick={() => void toggleVoiceRecording(true)}
+                      className="font-semibold underline cursor-pointer"
+                    >
+                      Use browser voice
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setError(null)}
+                    className="inline-flex items-center gap-1 font-semibold underline cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Dismiss</span>
+                  </button>
+                </div>
               </div>
             )}
             <div ref={bottomRef} />
@@ -1061,7 +1155,7 @@ export function AICoachView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => void toggleVoiceRecording()}
+                    onClick={() => void toggleVoiceRecording(false)}
                     disabled={loading || uploadingFile || (transcribing && !recording)}
                     aria-label={
                       recording
@@ -1125,7 +1219,7 @@ export function AICoachView({
                 Expenses log right away to Personal spending — tap Savings, Personal, or Emergency anytime to switch, or Undo.
               </p>
               <p className="text-[11px] text-ink-muted/90 font-medium">
-                AI Financial Coach can make mistakes. Always verify numbers and make financial decisions yourself.
+                {getUiCopy(language).coach.disclaimer}
               </p>
             </div>
           </div>

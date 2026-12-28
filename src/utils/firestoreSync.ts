@@ -34,6 +34,7 @@ const WORKSPACE_KEYS = new Set([
   'isDemoMode',
   'startingBalance',
   'startingSavings',
+  'startingEmergency',
   'monthlyIncome',
   'splitMonthlyIncome',
   'savingsPct',
@@ -48,11 +49,17 @@ const WORKSPACE_KEYS = new Set([
   'lastCheckInDate',
   'skippedSavingsTotal',
   'skippedCount',
+  'onboardingCompleted',
   'createdAt',
   'updatedAt',
 ]);
 
-const OPTIONAL_WORKSPACE_KEYS = new Set(['allowanceMode', 'customAllowanceAmount']);
+const OPTIONAL_WORKSPACE_KEYS = new Set([
+  'startingEmergency',
+  'allowanceMode',
+  'customAllowanceAmount',
+  'onboardingCompleted',
+]);
 
 function hasValidWorkspaceShape(data: Record<string, unknown>, uid: string): boolean {
   if (data.ownerId !== uid) return false;
@@ -92,6 +99,7 @@ function toWorkspacePayload(uid: string, state: PauseState) {
     isDemoMode: false,
     startingBalance: clamp(state.budget.startingBalance, 0, 100_000_000),
     startingSavings: clamp(state.budget.startingSavings, 0, 100_000_000),
+    startingEmergency: clamp(Number(state.budget.startingEmergency ?? 0), 0, 100_000_000),
     monthlyIncome: clamp(state.budget.monthlyIncome, 0, 100_000_000),
     splitMonthlyIncome: Boolean(state.budget.splitMonthlyIncome),
     savingsPct: clamp(state.budget.savingsPct, 0, 100),
@@ -109,7 +117,60 @@ function toWorkspacePayload(uid: string, state: PauseState) {
     lastCheckInDate: safeDate(state.gamification.lastCheckInDate, getTodayISO()),
     skippedSavingsTotal: clamp(state.gamification.skippedSavingsTotal, 0, 100_000_000),
     skippedCount: clamp(state.gamification.skippedCount, 0, 100_000),
+    onboardingCompleted: Boolean(state.onboardingCompleted),
   };
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code;
+  if (code === 'permission-denied') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.toLowerCase().includes('missing or insufficient permissions');
+}
+
+function readOnboardingFallback(uid: string): boolean {
+  try {
+    return localStorage.getItem(`pause_onboarding_done_${uid}`) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeOnboardingFallback(uid: string, completed: boolean): void {
+  try {
+    if (completed) {
+      localStorage.setItem(`pause_onboarding_done_${uid}`, 'true');
+    } else {
+      localStorage.removeItem(`pause_onboarding_done_${uid}`);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readEmergencyFallback(uid: string): number {
+  try {
+    const raw = localStorage.getItem(`pause_starting_emergency_${uid}`);
+    const n = raw === null ? 0 : Number(raw);
+    return Number.isFinite(n) ? clamp(n, 0, 100_000_000) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeEmergencyFallback(uid: string, amount: number): void {
+  try {
+    localStorage.setItem(`pause_starting_emergency_${uid}`, String(clamp(amount, 0, 100_000_000)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function stripNewOptionalFields<T extends Record<string, unknown>>(obj: T): Omit<T, 'startingEmergency' | 'onboardingCompleted'> {
+  const copy = { ...obj };
+  delete copy.startingEmergency;
+  delete copy.onboardingCompleted;
+  return copy;
 }
 
 export async function loadOrCreateUserWorkspace(uid: string): Promise<PauseState> {
@@ -119,12 +180,29 @@ export async function loadOrCreateUserWorkspace(uid: string): Promise<PauseState
     const base = createEmptyState();
 
     if (!snap.exists()) {
-      await setDoc(userRef, {
-        ...toWorkspacePayload(uid, base),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      return base;
+      const payload = toWorkspacePayload(uid, base);
+      try {
+        await setDoc(userRef, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (createErr) {
+        if (!isPermissionDeniedError(createErr)) throw createErr;
+        await setDoc(userRef, {
+          ...stripNewOptionalFields(payload),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return {
+        ...base,
+        onboardingCompleted: readOnboardingFallback(uid),
+        budget: {
+          ...base.budget,
+          startingEmergency: readEmergencyFallback(uid),
+        },
+      };
     }
 
     const d = snap.data();
@@ -205,6 +283,22 @@ export async function loadOrCreateUserWorkspace(uid: string): Promise<PauseState
     const monthlyIncome = clamp(Number(d.monthlyIncome), 0, 100_000_000);
     const startingBalance = clamp(Number(d.startingBalance ?? 0), 0, 100_000_000);
     const startingSavings = clamp(Number(d.startingSavings ?? 0), 0, 100_000_000);
+    const startingEmergency =
+      typeof d.startingEmergency === 'number' && Number.isFinite(d.startingEmergency)
+        ? clamp(d.startingEmergency, 0, 100_000_000)
+        : readEmergencyFallback(uid);
+    const hasExistingData =
+      transactions.length > 0 ||
+      goals.length > 0 ||
+      subscriptions.length > 0 ||
+      startingBalance > 0 ||
+      startingSavings > 0 ||
+      startingEmergency > 0 ||
+      monthlyIncome > 0;
+    const onboardingCompleted =
+      typeof d.onboardingCompleted === 'boolean'
+        ? d.onboardingCompleted || readOnboardingFallback(uid)
+        : hasExistingData || readOnboardingFallback(uid);
 
     const hydrated: PauseState = {
       currency: safeCurrency(d.currency),
@@ -212,6 +306,7 @@ export async function loadOrCreateUserWorkspace(uid: string): Promise<PauseState
       budget: {
         startingBalance,
         startingSavings,
+        startingEmergency,
         monthlyIncome,
         splitMonthlyIncome:
           typeof d.splitMonthlyIncome === 'boolean' ? d.splitMonthlyIncome : monthlyIncome > 0,
@@ -240,17 +335,28 @@ export async function loadOrCreateUserWorkspace(uid: string): Promise<PauseState
         challenges: base.gamification.challenges,
       },
       savedInsights: [],
+      onboardingCompleted,
       updatedAt: Date.now(),
     };
 
     // Upgrade legacy or malformed workspace docs to the current strict schema
     if (!hasValidWorkspaceShape(d, uid)) {
+      const payload = toWorkspacePayload(uid, hydrated);
       await deleteDoc(userRef);
-      await setDoc(userRef, {
-        ...toWorkspacePayload(uid, hydrated),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await setDoc(userRef, {
+          ...payload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (upgradeErr) {
+        if (!isPermissionDeniedError(upgradeErr)) throw upgradeErr;
+        await setDoc(userRef, {
+          ...stripNewOptionalFields(payload),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
 
     return hydrated;
@@ -266,6 +372,7 @@ export async function saveWorkspaceMeta(uid: string, state: PauseState): Promise
     isDemoMode: false,
     startingBalance: clamp(state.budget.startingBalance, 0, 100_000_000),
     startingSavings: clamp(state.budget.startingSavings, 0, 100_000_000),
+    startingEmergency: clamp(Number(state.budget.startingEmergency ?? 0), 0, 100_000_000),
     monthlyIncome: clamp(state.budget.monthlyIncome, 0, 100_000_000),
     splitMonthlyIncome: Boolean(state.budget.splitMonthlyIncome),
     savingsPct: clamp(state.budget.savingsPct, 0, 100),
@@ -283,29 +390,63 @@ export async function saveWorkspaceMeta(uid: string, state: PauseState): Promise
     lastCheckInDate: safeDate(state.gamification.lastCheckInDate, getTodayISO()),
     skippedSavingsTotal: clamp(state.gamification.skippedSavingsTotal, 0, 100_000_000),
     skippedCount: clamp(state.gamification.skippedCount, 0, 100_000),
+    onboardingCompleted: Boolean(state.onboardingCompleted),
     updatedAt: serverTimestamp(),
   };
+
+  writeEmergencyFallback(uid, payload.startingEmergency);
+  if (payload.onboardingCompleted) {
+    writeOnboardingFallback(uid, true);
+  }
 
   try {
     await updateDoc(userRef, payload);
   } catch (firstError) {
+    if (isPermissionDeniedError(firstError)) {
+      try {
+        await updateDoc(userRef, stripNewOptionalFields(payload));
+        return;
+      } catch {
+        // Fall through to full recovery check below
+      }
+    }
     try {
       const snap = await getDoc(userRef);
       if (!snap.exists()) {
-        await setDoc(userRef, {
-          ...toWorkspacePayload(uid, state),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        const full = toWorkspacePayload(uid, state);
+        try {
+          await setDoc(userRef, {
+            ...full,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (setErr) {
+          if (!isPermissionDeniedError(setErr)) throw setErr;
+          await setDoc(userRef, {
+            ...stripNewOptionalFields(full),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
         return;
       }
       if (!hasValidWorkspaceShape(snap.data(), uid)) {
+        const full = toWorkspacePayload(uid, state);
         await deleteDoc(userRef);
-        await setDoc(userRef, {
-          ...toWorkspacePayload(uid, state),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        try {
+          await setDoc(userRef, {
+            ...full,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (setErr) {
+          if (!isPermissionDeniedError(setErr)) throw setErr;
+          await setDoc(userRef, {
+            ...stripNewOptionalFields(full),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
         return;
       }
     } catch (recoveryError) {
@@ -788,38 +929,52 @@ export async function clearUserWorkspaceCloud(
   subIds: string[],
   waitIds: string[]
 ): Promise<void> {
+  writeEmergencyFallback(uid, 0);
+  writeOnboardingFallback(uid, emptyState.onboardingCompleted !== false);
+  const resetPayload = {
+    currency: emptyState.currency,
+    isDemoMode: false,
+    startingBalance: 0,
+    startingSavings: 0,
+    startingEmergency: 0,
+    monthlyIncome: 0,
+    splitMonthlyIncome: false,
+    savingsPct: emptyState.budget.savingsPct,
+    essentialsPct: emptyState.budget.essentialsPct,
+    personalPct: emptyState.budget.personalPct,
+    emergencyPct: emptyState.budget.emergencyPct,
+    allowanceRollover: emptyState.budget.allowanceRollover,
+    allowanceMode: 'auto',
+    customAllowanceAmount: 0,
+    sweptToSavings: 0,
+    streakDays: 0,
+    lastCheckInDate: emptyState.gamification.lastCheckInDate,
+    skippedSavingsTotal: 0,
+    skippedCount: 0,
+    onboardingCompleted: emptyState.onboardingCompleted !== false,
+    updatedAt: serverTimestamp(),
+  };
+
   try {
     const coachSnap = await getDocs(
       query(collection(db, 'users', uid, 'coachChats'), where('ownerId', '==', uid), limit(50))
     );
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'users', uid), {
-      currency: emptyState.currency,
-      isDemoMode: false,
-      startingBalance: 0,
-      startingSavings: 0,
-      monthlyIncome: 0,
-      splitMonthlyIncome: false,
-      savingsPct: emptyState.budget.savingsPct,
-      essentialsPct: emptyState.budget.essentialsPct,
-      personalPct: emptyState.budget.personalPct,
-      emergencyPct: emptyState.budget.emergencyPct,
-      allowanceRollover: emptyState.budget.allowanceRollover,
-      allowanceMode: 'auto',
-      customAllowanceAmount: 0,
-      sweptToSavings: 0,
-      streakDays: 0,
-      lastCheckInDate: emptyState.gamification.lastCheckInDate,
-      skippedSavingsTotal: 0,
-      skippedCount: 0,
-      updatedAt: serverTimestamp(),
-    });
-    txIds.slice(0, 150).forEach((id) => batch.delete(doc(db, 'users', uid, 'transactions', id)));
-    goalIds.slice(0, 50).forEach((id) => batch.delete(doc(db, 'users', uid, 'goals', id)));
-    subIds.slice(0, 50).forEach((id) => batch.delete(doc(db, 'users', uid, 'subscriptions', id)));
-    waitIds.slice(0, 50).forEach((id) => batch.delete(doc(db, 'users', uid, 'waiting', id)));
-    coachSnap.docs.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
+    const runCommit = async (payload: Record<string, unknown>) => {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'users', uid), payload);
+      txIds.slice(0, 150).forEach((id) => batch.delete(doc(db, 'users', uid, 'transactions', id)));
+      goalIds.slice(0, 50).forEach((id) => batch.delete(doc(db, 'users', uid, 'goals', id)));
+      subIds.slice(0, 50).forEach((id) => batch.delete(doc(db, 'users', uid, 'subscriptions', id)));
+      waitIds.slice(0, 50).forEach((id) => batch.delete(doc(db, 'users', uid, 'waiting', id)));
+      coachSnap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    };
+    try {
+      await runCommit(resetPayload);
+    } catch (firstErr) {
+      if (!isPermissionDeniedError(firstErr)) throw firstErr;
+      await runCommit(stripNewOptionalFields(resetPayload));
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
   }

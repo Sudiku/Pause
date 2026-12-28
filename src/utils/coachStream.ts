@@ -1,10 +1,13 @@
-import type { ChatMessage, CoachAction, FinancialSnapshotPayload } from '../types.ts';
+import type { AppLanguageCode } from '../../shared/languages.ts';
+import type { AiProviderSource, ChatMessage, CoachAction, FinancialSnapshotPayload } from '../types.ts';
 import { getAuthHeaders } from './api.ts';
 
 export interface StreamCoachParams {
   snapshot: FinancialSnapshotPayload;
   message: string;
   history: Pick<ChatMessage, 'role' | 'text'>[];
+  language?: AppLanguageCode;
+  demoMode?: boolean;
   signal: AbortSignal;
   onStatus?: (phase: 'thinking' | 'writing') => void;
   onDelta?: (accumulatedText: string) => void;
@@ -14,12 +17,16 @@ export interface StreamCoachParams {
 export interface StreamCoachResult {
   reply: string;
   actions: CoachAction[];
+  provider?: AiProviderSource;
+  model?: string;
 }
 
 export async function streamCoachReply({
   snapshot,
   message,
   history,
+  language = 'en-IN',
+  demoMode = false,
   signal,
   onStatus,
   onDelta,
@@ -33,6 +40,8 @@ export async function streamCoachReply({
     body: JSON.stringify({
       snapshot,
       message,
+      language,
+      demoMode,
       stream: true,
       history: history.map((m) => ({
         role: m.role,
@@ -58,6 +67,8 @@ export async function streamCoachReply({
     const data = (await res.json()) as {
       reply?: unknown;
       actions?: CoachAction[];
+      provider?: AiProviderSource;
+      model?: string;
       error?: unknown;
     };
     const reply = String(data.reply ?? '').trim();
@@ -65,7 +76,12 @@ export async function streamCoachReply({
     if (!reply && actions.length === 0) {
       throw new Error('No reply received from the AI Coach. Please try again.');
     }
-    return { reply, actions };
+    return {
+      reply,
+      actions,
+      provider: data.provider,
+      model: data.model,
+    };
   }
 
   const reader = res.body.getReader();
@@ -74,6 +90,8 @@ export async function streamCoachReply({
   let accumulatedText = '';
   let collectedActions: CoachAction[] = [];
   let doneReply: string | null = null;
+  let doneProvider: AiProviderSource | undefined;
+  let doneModel: string | undefined;
   let streamError: string | null = null;
 
   while (true) {
@@ -120,6 +138,17 @@ export async function streamCoachReply({
         if (Array.isArray(payload.actions)) {
           collectedActions = payload.actions as CoachAction[];
         }
+        if (
+          payload.provider === 'sarvam' ||
+          payload.provider === 'gemini' ||
+          payload.provider === 'local' ||
+          payload.provider === 'demo'
+        ) {
+          doneProvider = payload.provider;
+        }
+        if (typeof payload.model === 'string') {
+          doneModel = payload.model;
+        }
       } else if (eventName === 'error' && typeof payload.error === 'string') {
         streamError = payload.error;
       }
@@ -135,7 +164,12 @@ export async function streamCoachReply({
     throw new Error('No reply received from the AI Coach. Please try again.');
   }
 
-  return { reply: finalReply, actions: collectedActions };
+  return {
+    reply: finalReply,
+    actions: collectedActions,
+    provider: doneProvider,
+    model: doneModel,
+  };
 }
 
 export function shouldAutoApplyCoachAction(action: CoachAction): boolean {

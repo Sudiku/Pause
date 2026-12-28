@@ -24,6 +24,7 @@ export type SectionId =
   | 'coach'
   | 'buy'
   | 'subscriptions'
+  | 'guide'
   | 'settings';
 
 export type TransactionType = 'income' | 'expense';
@@ -133,6 +134,7 @@ export type AllowanceMode = 'auto' | 'weekly' | 'daily';
 export interface BudgetPlan {
   startingBalance: number;
   startingSavings: number;
+  startingEmergency?: number;
   monthlyIncome: number;
   splitMonthlyIncome: boolean;
   incomeSources: IncomeSource[];
@@ -169,6 +171,21 @@ export interface SubscriptionItem {
 
 export type Verdict = 'affordable' | 'wait' | 'not_recommended';
 
+export type AiProviderSource = 'sarvam' | 'gemini' | 'local' | 'demo';
+
+export interface PauseDecisionProbabilities {
+  buy: number;
+  pause: number;
+  cooler24h: number;
+}
+
+export interface PauseDecisionGoalImpact {
+  impactedGoal?: string;
+  delayDaysEstimate?: number;
+  monthlySavingsPctOfGoal?: number;
+  summary: string;
+}
+
 export interface BeforeYouBuyResult {
   item: string;
   price: number;
@@ -183,7 +200,12 @@ export interface BeforeYouBuyResult {
   remainingPersonalAfter: number;
   remainingBalanceAfter: number;
   impactNote: string;
-  source: 'sarvam' | 'gemini' | 'local';
+  source: AiProviderSource;
+  model?: string;
+  language?: string;
+  nudge?: string;
+  probabilities?: PauseDecisionProbabilities;
+  goalImpact?: PauseDecisionGoalImpact;
 }
 
 export interface WaitingItem {
@@ -323,6 +345,8 @@ export interface ChatMessage {
   text: string;
   timestamp: number;
   actions?: CoachAction[];
+  provider?: AiProviderSource;
+  model?: string;
 }
 
 export interface CoachChatThread {
@@ -342,6 +366,7 @@ export interface PauseState {
   waiting: WaitingItem[];
   gamification: GamificationState;
   savedInsights: AIInsight[];
+  onboardingCompleted?: boolean;
   updatedAt: number;
 }
 
@@ -404,4 +429,68 @@ export interface FinancialSnapshotPayload {
   upcomingSubscriptionsTotal: number;
   monthlySubscriptionsTotal: number;
   skippedSavingsTotal: number;
+}
+
+export interface TranslateResult {
+  translatedText: string;
+  detectedLanguage: string;
+  targetLanguage: string;
+  mode: 'translate' | 'transliterate';
+  provider: AiProviderSource;
+  model: string;
+}
+
+export interface VoiceAgentTurnResult {
+  reply: string;
+  audioBase64?: string | null;
+  mimeType?: string;
+  language: string;
+  provider: AiProviderSource;
+  model: string;
+  recommendedAction?: 'skip' | 'wait24h' | 'buy' | 'continue';
+}
+
+export interface ContentStudioVoiceSummary {
+  id: string;
+  name: string;
+  language?: string;
+}
+
+export interface CoolerAudioReminderResult {
+  script: string;
+  audioBase64?: string | null;
+  mimeType?: string;
+  language: string;
+  speaker: string;
+  voiceSource?: 'voice-cloning' | 'bulbul';
+  provider: AiProviderSource;
+  model: string;
+}
+
+export interface CoworkCheckupStep {
+  label: string;
+  status: 'done';
+  detail: string;
+}
+
+export interface CoworkCheckupAction {
+  id: string;
+  kind: 'review_subscription' | 'pause_subscription' | 'move_to_goal' | 'sweep_allowance';
+  title: string;
+  description: string;
+  estimatedImpact: number;
+  subscriptionId?: string;
+  goalId?: string;
+  amount?: number;
+  priority: 'high' | 'medium' | 'low';
+}
+
+export interface CoworkCheckupResult {
+  summary: string;
+  priorityLabel: 'High savings opportunity' | 'Steady progress' | 'Keep momentum';
+  steps: CoworkCheckupStep[];
+  actions: CoworkCheckupAction[];
+  potentialMonthlySavings: number;
+  provider: AiProviderSource;
+  model: string;
 }

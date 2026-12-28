@@ -47,10 +47,10 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'currency', 'isDemoMode', 'startingBalance', 'startingSavings', 'monthlyIncome',
+          'ownerId', 'currency', 'isDemoMode', 'startingBalance', 'startingSavings', 'startingEmergency', 'monthlyIncome',
           'splitMonthlyIncome', 'savingsPct', 'essentialsPct', 'personalPct', 'emergencyPct',
           'allowanceRollover', 'allowanceMode', 'customAllowanceAmount', 'sweptToSavings', 'streakDays',
-          'lastCheckInDate', 'skippedSavingsTotal', 'skippedCount',
+          'lastCheckInDate', 'skippedSavingsTotal', 'skippedCount', 'onboardingCompleted',
           'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId)
@@ -58,6 +58,7 @@ service cloud.firestore {
         && data.isDemoMode is bool
         && isNumRange(data.startingBalance, 0, 100000000)
         && isNumRange(data.startingSavings, 0, 100000000)
+        && (!('startingEmergency' in data) || isNumRange(data.startingEmergency, 0, 100000000))
         && isNumRange(data.monthlyIncome, 0, 100000000)
         && data.splitMonthlyIncome is bool
         && isNumRange(data.savingsPct, 0, 100)
@@ -72,6 +73,7 @@ service cloud.firestore {
         && isValidDateString(data.lastCheckInDate)
         && isNumRange(data.skippedSavingsTotal, 0, 100000000)
         && isNumRange(data.skippedCount, 0, 100000)
+        && (!('onboardingCompleted' in data) || data.onboardingCompleted is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -162,10 +164,10 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'currency', 'isDemoMode', 'startingBalance', 'startingSavings', 'monthlyIncome',
+            'currency', 'isDemoMode', 'startingBalance', 'startingSavings', 'startingEmergency', 'monthlyIncome',
             'splitMonthlyIncome', 'savingsPct', 'essentialsPct', 'personalPct', 'emergencyPct',
             'allowanceRollover', 'allowanceMode', 'customAllowanceAmount', 'sweptToSavings', 'streakDays',
-            'lastCheckInDate', 'skippedSavingsTotal', 'skippedCount',
+            'lastCheckInDate', 'skippedSavingsTotal', 'skippedCount', 'onboardingCompleted',
             'updatedAt'
           ])
         );

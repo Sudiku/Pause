@@ -15,6 +15,7 @@ export function createEmptyState(): PauseState {
     budget: {
       startingBalance: 0,
       startingSavings: 0,
+      startingEmergency: 0,
       monthlyIncome: 0,
       splitMonthlyIncome: false,
       incomeSources: [],
@@ -64,6 +65,7 @@ export function createEmptyState(): PauseState {
       ],
     },
     savedInsights: [],
+    onboardingCompleted: false,
     updatedAt: Date.now(),
   };
 }

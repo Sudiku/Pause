@@ -205,7 +205,7 @@ export function createApp({
           ...normalizeHistory(req.body?.history),
           { role: 'user', content: question },
         ],
-        (raw) => cleanReply(raw) || null
+        (raw: string) => cleanReply(raw) || null
       );
       res.json({ reply: value });
     } catch (err) {
@@ -270,13 +270,14 @@ export function createApp({
   });
 
   // Express's default handler would log the request body and can reveal file paths.
-  app.use('/api', (err: { status?: number }, _req: Request, res: Response, next: NextFunction) => {
+  app.use('/api', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) {
       next(err);
       return;
     }
-    const isClientError = err.status !== undefined && err.status >= 400 && err.status < 500;
-    res.status(isClientError ? err.status! : 500).json({
+    const status = (err as { status?: number } | null)?.status;
+    const isClientError = status !== undefined && status >= 400 && status < 500;
+    res.status(isClientError ? status! : 500).json({
       error: isClientError ? 'The request could not be read.' : 'Something went wrong. Please try again.',
     });
   });

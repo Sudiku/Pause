@@ -288,7 +288,10 @@ export function computeFinances(state: PauseState): ComputedFinances {
     allTimePersonalExpenses -
     unbilledSubscriptionsTotal -
     state.budget.sweptToSavings;
-  const emergencyBalance = Math.max(0, allTimeAllocated.emergency - allTimeEmergencyExpenses);
+  const emergencyBalance = Math.max(
+    0,
+    (state.budget.startingEmergency || 0) + allTimeAllocated.emergency - allTimeEmergencyExpenses
+  );
   const totalBalance = Math.max(0, personalBalance);
 
   const monthlyPersonalExpenses =

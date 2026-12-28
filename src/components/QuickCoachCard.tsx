@@ -9,7 +9,9 @@ import {
   Trash2,
   FileSpreadsheet,
   Volume2,
+  RotateCcw,
 } from 'lucide-react';
+import type { AppLanguageCode } from '../../shared/languages.ts';
 import type {
   ChatMessage,
   CoachAction,
@@ -17,6 +19,7 @@ import type {
   DebitAccount,
   FinancialSnapshotPayload,
 } from '../types.ts';
+import { formatProviderAttribution } from '../utils/api.ts';
 import {
   shouldAutoApplyCoachAction,
   streamCoachReply,
@@ -25,6 +28,8 @@ import { CoachActionCards } from './CoachActionCards.tsx';
 import { formatMoney } from '../utils/finance.ts';
 import { parseSpreadsheetFile } from '../utils/spreadsheetImport.ts';
 import {
+  isBrowserSpeechRecognitionSupported,
+  startBrowserSpeechFallback,
   startLiveDictation,
   type LiveDictationSession,
 } from '../utils/voiceRecorder.ts';
@@ -36,6 +41,8 @@ import {
 
 interface QuickCoachCardProps {
   snapshot: FinancialSnapshotPayload;
+  language?: AppLanguageCode;
+  demoMode?: boolean;
   onExecuteAction: (action: CoachAction) => CoachAction | null;
   onUndoAction: (action: CoachAction) => boolean;
   onSwitchTxAccount: (action: CoachAction, account: DebitAccount) => CoachAction | null;
@@ -51,6 +58,8 @@ const QUICK_PROMPTS = [
 
 export function QuickCoachCard({
   snapshot,
+  language = 'en-IN',
+  demoMode = false,
   onExecuteAction,
   onUndoAction,
   onSwitchTxAccount,
@@ -66,6 +75,8 @@ export function QuickCoachCard({
   const [transcribing, setTranscribing] = useState(false);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [voiceFallbackAvailable, setVoiceFallbackAvailable] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [ttsLoadingId, setTtsLoadingId] = useState<string | null>(null);
   const [ttsPlayingId, setTtsPlayingId] = useState<string | null>(null);
 
@@ -97,7 +108,7 @@ export function QuickCoachCard({
     );
   }
 
-  async function toggleVoiceRecording() {
+  async function toggleVoiceRecording(useBrowserFallback = false) {
     if (loading || (transcribing && !recording)) return;
     if (recording) {
       const session = dictationRef.current;
@@ -115,22 +126,42 @@ export function QuickCoachCard({
     }
 
     setError(null);
+    setNotice(null);
+    setVoiceFallbackAvailable(false);
+    const activeLang = language || getSavedBulbulPrefs().languageCode;
     try {
-      const prefs = getSavedBulbulPrefs();
-      const session = await startLiveDictation({
-        languageCode: prefs.languageCode === 'en-IN' ? 'auto' : prefs.languageCode,
-        onChunkTranscript: (chunk) => {
-          setInput((prev) => (prev.trim() ? `${prev.trim()} ${chunk}` : chunk).slice(0, 800));
-        },
-        onChunkPending: setTranscribing,
-        onError: (msg) => setError(msg),
-      });
+      const session = useBrowserFallback
+        ? startBrowserSpeechFallback({
+            languageCode: activeLang,
+            onChunkTranscript: (chunk) => {
+              setInput((prev) => (prev.trim() ? `${prev.trim()} ${chunk}` : chunk).slice(0, 800));
+            },
+            onError: (msg) => setError(msg),
+            onEnded: () => setRecording(false),
+          })
+        : await startLiveDictation({
+            languageCode: activeLang === 'en-IN' ? 'auto' : activeLang,
+            demoMode,
+            onChunkTranscript: (chunk) => {
+              setInput((prev) => (prev.trim() ? `${prev.trim()} ${chunk}` : chunk).slice(0, 800));
+            },
+            onChunkPending: setTranscribing,
+            onError: (msg) => {
+              setError(msg);
+              setVoiceFallbackAvailable(isBrowserSpeechRecognitionSupported());
+            },
+            onEnded: () => setRecording(false),
+          });
       dictationRef.current = session;
       setRecording(true);
+      if (useBrowserFallback || demoMode) {
+        setNotice('Using browser speech input fallback.');
+      }
     } catch (err) {
       dictationRef.current = null;
       setRecording(false);
       setError(err instanceof Error ? err.message : 'Microphone permission denied.');
+      setVoiceFallbackAvailable(isBrowserSpeechRecognitionSupported());
     }
   }
 
@@ -141,18 +172,23 @@ export function QuickCoachCard({
       return;
     }
     setError(null);
+    setNotice(null);
     setTtsLoadingId(messageId);
     const prefs = getSavedBulbulPrefs();
     try {
-      await speakWithBulbul({
+      const spoken = await speakWithBulbul({
         text,
-        languageCode: prefs.languageCode,
+        languageCode: language || prefs.languageCode,
         speaker: prefs.speaker,
+        demoMode,
         onStopOrEnd: () => {
           setTtsPlayingId((curr) => (curr === messageId ? null : curr));
         },
       });
       setTtsPlayingId(messageId);
+      if (spoken.warning) {
+        setNotice(spoken.warning);
+      }
     } catch (err) {
       setTtsPlayingId(null);
       setError(err instanceof Error ? err.message : 'Unable to play Sarvam Bulbul voice.');
@@ -206,6 +242,7 @@ export function QuickCoachCard({
         text: `Found ${parsed.items.length} ${parsed.items.length === 1 ? 'transaction' : 'transactions'} in ${parsed.fileName}${totals.length ? ` (${totals.join(', ')})` : ''}.${parsed.truncated ? ' Showing the first 60 rows.' : ''} Review and tap Import to Ledger below.`,
         timestamp: now + 1,
         actions: [importAction],
+        provider: 'local',
       };
 
       setMessages((prev) => [...prev, userMsg, assistantMsg]);
@@ -230,6 +267,7 @@ export function QuickCoachCard({
     setMessages(nextHistory);
     setInput('');
     setError(null);
+    setNotice(null);
     setStreamingText('');
     setStreamPhase('writing');
     setLoading(true);
@@ -242,13 +280,15 @@ export function QuickCoachCard({
         snapshot,
         message: trimmed,
         history: messages,
+        language,
+        demoMode,
         signal: controller.signal,
         onStatus: setStreamPhase,
         onDelta: setStreamingText,
       });
 
       const processedActions = result.actions.map((act) => {
-        if (shouldAutoApplyCoachAction(act)) {
+        if (shouldAutoApplyCoachAction(act) && onExecuteAction) {
           const applied = onExecuteAction(act);
           if (applied) return applied;
         }
@@ -260,6 +300,8 @@ export function QuickCoachCard({
         role: 'assistant',
         text: result.reply,
         timestamp: Date.now(),
+        provider: result.provider,
+        model: result.model,
         ...(processedActions.length > 0 ? { actions: processedActions } : {}),
       };
 
@@ -325,6 +367,7 @@ export function QuickCoachCard({
               onClick={() => {
                 setMessages([]);
                 setError(null);
+                setNotice(null);
               }}
               aria-label="Clear quick chat"
               title="Clear quick chat"
@@ -339,75 +382,83 @@ export function QuickCoachCard({
       {/* Inline conversation preview */}
       {(messages.length > 0 || loading) && (
         <div className="max-h-80 overflow-y-auto space-y-3 pr-1">
-          {messages.map((m) => (
-            <div
-              key={m.id}
-              className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
-            >
+          {messages.map((m) => {
+            const attr = formatProviderAttribution(m.provider, m.model);
+            return (
               <div
-                className={`max-w-[92%] sm:max-w-[85%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
-                  m.role === 'user'
-                    ? 'bg-navy-900 text-white'
-                    : 'bg-canvas border border-line text-ink'
-                }`}
+                key={m.id}
+                className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
               >
-                {m.role === 'assistant' && (
-                  <div className="flex flex-col items-end gap-0.5 mb-1">
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleListen(m.id, m.text)}
-                      disabled={ttsLoadingId !== null && ttsLoadingId !== m.id}
-                      aria-label={ttsPlayingId === m.id ? 'Stop audio' : 'Listen with Sarvam Bulbul'}
-                      title="Listen with Sarvam Bulbul"
-                      className="min-h-[24px] px-2 rounded-lg border border-line bg-surface hover:border-emerald-brand text-[11px] font-medium text-ink-secondary hover:text-ink inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      {ttsLoadingId === m.id ? (
-                        <Loader2 className="w-3 h-3 animate-spin text-emerald-brand" />
-                      ) : ttsPlayingId === m.id ? (
-                        <Square className="w-2.5 h-2.5 fill-current text-crimson-brand" />
-                      ) : (
-                        <Volume2 className="w-3 h-3 text-emerald-brand" />
-                      )}
-                      <span>{ttsPlayingId === m.id ? 'Stop' : 'Listen'}</span>
-                    </button>
-                    <span className="text-[9px] text-ink-muted leading-none">
-                      Bulbul · Sarvam TTS
-                    </span>
-                  </div>
-                )}
-                <p className="whitespace-pre-line">{m.text.replace(/###\s+/g, '').replace(/\*\*/g, '')}</p>
-                {m.actions && (
-                  <CoachActionCards
-                    messageId={m.id}
-                    actions={m.actions}
-                    interactive
-                    currency={snapshot.currency}
-                    onConfirmAction={(msgId, act) => {
-                      const applied = onExecuteAction(act);
-                      if (applied) updateActionInMessages(msgId, applied);
-                    }}
-                    onDismissAction={(msgId, act) => {
-                      updateActionInMessages(msgId, { ...act, status: 'dismissed' });
-                    }}
-                    onUndoAction={(msgId, act) => {
-                      if (onUndoAction(act)) {
-                        updateActionInMessages(msgId, { ...act, status: 'undone' });
-                      }
-                    }}
-                    onSwitchDebitAccount={(msgId, act, nextAccount) => {
-                      const updated = onSwitchTxAccount(act, nextAccount);
-                      if (updated) updateActionInMessages(msgId, updated);
-                    }}
-                    onSwitchIncomeMode={(msgId, act, mode) => {
-                      if (!onSwitchIncomeMode) return;
-                      const updated = onSwitchIncomeMode(act, mode);
-                      if (updated) updateActionInMessages(msgId, updated);
-                    }}
-                  />
-                )}
+                <div
+                  className={`max-w-[92%] sm:max-w-[85%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
+                    m.role === 'user'
+                      ? 'bg-navy-900 text-white'
+                      : 'bg-canvas border border-line text-ink'
+                  }`}
+                >
+                  {m.role === 'assistant' && (
+                    <div className="flex items-start justify-between gap-2 mb-1">
+                      <span className="text-[10px] text-ink-muted font-medium">
+                        {attr ?? 'PAUSE Coach'}
+                      </span>
+                      <div className="flex flex-col items-end gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleListen(m.id, m.text)}
+                          disabled={ttsLoadingId !== null && ttsLoadingId !== m.id}
+                          aria-label={ttsPlayingId === m.id ? 'Stop audio' : 'Listen with Sarvam Bulbul'}
+                          title="Listen with Sarvam Bulbul"
+                          className="min-h-[24px] px-2 rounded-lg border border-line bg-surface hover:border-emerald-brand text-[11px] font-medium text-ink-secondary hover:text-ink inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          {ttsLoadingId === m.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin text-emerald-brand" />
+                          ) : ttsPlayingId === m.id ? (
+                            <Square className="w-2.5 h-2.5 fill-current text-crimson-brand" />
+                          ) : (
+                            <Volume2 className="w-3 h-3 text-emerald-brand" />
+                          )}
+                          <span>{ttsPlayingId === m.id ? 'Stop' : 'Listen'}</span>
+                        </button>
+                        <span className="text-[9px] text-ink-muted leading-none">
+                          Bulbul · Sarvam TTS
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                  <p className="whitespace-pre-line">{m.text.replace(/###\s+/g, '').replace(/\*\*/g, '')}</p>
+                  {m.actions && (
+                    <CoachActionCards
+                      messageId={m.id}
+                      actions={m.actions}
+                      interactive
+                      currency={snapshot.currency}
+                      onConfirmAction={(msgId, act) => {
+                        const applied = onExecuteAction(act);
+                        if (applied) updateActionInMessages(msgId, applied);
+                      }}
+                      onDismissAction={(msgId, act) => {
+                        updateActionInMessages(msgId, { ...act, status: 'dismissed' });
+                      }}
+                      onUndoAction={(msgId, act) => {
+                        if (onUndoAction(act)) {
+                          updateActionInMessages(msgId, { ...act, status: 'undone' });
+                        }
+                      }}
+                      onSwitchDebitAccount={(msgId, act, nextAccount) => {
+                        const updated = onSwitchTxAccount(act, nextAccount);
+                        if (updated) updateActionInMessages(msgId, updated);
+                      }}
+                      onSwitchIncomeMode={(msgId, act, mode) => {
+                        if (!onSwitchIncomeMode) return;
+                        const updated = onSwitchIncomeMode(act, mode);
+                        if (updated) updateActionInMessages(msgId, updated);
+                      }}
+                    />
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
 
           {loading && (
             <div className="flex justify-start">
@@ -433,10 +484,35 @@ export function QuickCoachCard({
         </div>
       )}
 
-      {error && (
-        <p role="alert" className="text-xs text-crimson-text bg-crimson-soft border border-crimson-brand/30 rounded-xl px-3 py-2">
-          {error}
+      {notice && (
+        <p className="text-xs text-ink-secondary bg-canvas border border-line rounded-xl px-3 py-2">
+          {notice}
         </p>
+      )}
+
+      {error && (
+        <div role="alert" className="text-xs text-crimson-text bg-crimson-soft border border-crimson-brand/30 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+          <span>{error}</span>
+          <div className="flex items-center gap-2">
+            {voiceFallbackAvailable && (
+              <button
+                type="button"
+                onClick={() => void toggleVoiceRecording(true)}
+                className="font-semibold underline cursor-pointer"
+              >
+                Use browser voice
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="inline-flex items-center gap-1 font-semibold underline cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Dismiss</span>
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Input form */}
@@ -467,7 +543,7 @@ export function QuickCoachCard({
           <div className="flex flex-col items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={() => void toggleVoiceRecording()}
+              onClick={() => void toggleVoiceRecording(false)}
               disabled={loading || uploadingFile || (transcribing && !recording)}
               aria-label={recording ? 'Stop dictation' : 'Live dictate with Sarvam'}
               title={recording ? 'Tap to stop' : 'Live Dictate (Sarvam speech to clean text)'}

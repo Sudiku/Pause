@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Plus, Trash2, Award, Flame, Check, Target } from 'lucide-react';
+import { getUiCopy } from '../../shared/i18n.ts';
+import type { AppLanguageCode } from '../../shared/languages.ts';
 import type { CurrencyCode, GamificationState, SavingsGoal } from '../../shared/types.ts';
 import { computeGoalSchedule, formatMoney, formatShortDate, type ComputedFinances } from '../../shared/finance.ts';
 
@@ -12,6 +14,7 @@ interface SavingsGoalsViewProps {
   onDeleteGoal: (id: string) => void;
   onToggleChallenge: (id: string) => void;
   onMilestoneReached: (message: string) => void;
+  language?: AppLanguageCode;
 }
 
 const CATEGORIES: SavingsGoal['category'][] = ['Tech', 'Emergency', 'Education', 'Travel', 'Lifestyle'];
@@ -25,6 +28,7 @@ export function SavingsGoalsView({
   onDeleteGoal,
   onToggleChallenge,
   onMilestoneReached,
+  language = 'en-IN',
 }: SavingsGoalsViewProps) {
   const [name, setName] = useState('');
   const [targetAmount, setTargetAmount] = useState('');
@@ -102,9 +106,11 @@ export function SavingsGoalsView({
     <div className="space-y-6">
       <div className="flex flex-wrap items-baseline justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold text-ink tracking-tight">Savings Goals</h1>
+          <h1 className="font-display text-2xl font-bold text-ink tracking-tight">
+            {getUiCopy(language).pages.goals.title}
+          </h1>
           <p className="text-sm text-ink-secondary">
-            Track multiple targets with required weekly & monthly savings and milestone celebrations.
+            {getUiCopy(language).pages.goals.subtitle}
           </p>
         </div>
         <div className="text-right">

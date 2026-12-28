@@ -23,8 +23,11 @@ import {
   RotateCcw,
   Wallet,
 } from 'lucide-react';
+import type { AppLanguageCode } from '../../shared/languages.ts';
+import { getUiCopy } from '../../shared/i18n.ts';
 import type {
   AIInsight,
+  AiProviderSource,
   AllowanceMode,
   BudgetPlan,
   CoachAction,
@@ -41,13 +44,15 @@ import {
   getEffectiveSplitPcts,
   type ComputedFinances,
 } from '../utils/finance.ts';
-import { postApi } from '../utils/api.ts';
+import { formatProviderAttribution, postApi } from '../utils/api.ts';
 import { QuickCoachCard } from './QuickCoachCard.tsx';
 
 interface DashboardViewProps {
   state: PauseState;
   finances: ComputedFinances;
   snapshot: FinancialSnapshotPayload;
+  language?: AppLanguageCode;
+  demoMode?: boolean;
   onNavigate: (section: SectionId) => void;
   onOpenAddTx: () => void;
   onSweepUnused: (amount?: number) => void;
@@ -75,6 +80,8 @@ export function DashboardView({
   state,
   finances,
   snapshot,
+  language = 'en-IN',
+  demoMode = false,
   onNavigate,
   onOpenAddTx,
   onSweepUnused,
@@ -90,8 +97,11 @@ export function DashboardView({
   onOpenCoachWithThread,
 }: DashboardViewProps) {
   const [insights, setInsights] = useState<AIInsight[]>(state.savedInsights);
+  const d = getUiCopy(language).dashboard;
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [insightsError, setInsightsError] = useState<string | null>(null);
+  const [insightsSource, setInsightsSource] = useState<AiProviderSource | undefined>(undefined);
+  const [insightsModel, setInsightsModel] = useState<string | undefined>(undefined);
   const [setupBalance, setSetupBalance] = useState('');
   const [setupSavings, setSetupSavings] = useState('');
   const [setupIncome, setSetupIncome] = useState('');
@@ -116,6 +126,7 @@ export function DashboardView({
   const needsSetup =
     state.budget.startingBalance === 0 &&
     (state.budget.startingSavings || 0) === 0 &&
+    (state.budget.startingEmergency || 0) === 0 &&
     finances.plannedIncome === 0 &&
     state.transactions.length === 0;
 
@@ -190,9 +201,15 @@ export function DashboardView({
     setInsightsLoading(true);
     setInsightsError(null);
     try {
-      const data = await postApi<{ insights?: unknown }>('/api/insights', { snapshot });
+      const data = await postApi<{
+        insights?: unknown;
+        source?: AiProviderSource;
+        model?: string;
+      }>('/api/insights', { snapshot, language, demoMode });
       const list = Array.isArray(data.insights) ? (data.insights as AIInsight[]) : [];
       setInsights(list);
+      setInsightsSource(data.source);
+      setInsightsModel(data.model);
       onSaveInsights(list);
     } catch (err) {
       setInsightsError(err instanceof Error ? err.message : 'Unable to reach AI insights right now.');
@@ -485,7 +502,7 @@ export function DashboardView({
             className="text-left rounded-2xl bg-emerald-soft border border-emerald-brand/30 hover:border-emerald-brand/60 p-5 sm:p-6 flex flex-col justify-between min-h-[132px] transition-colors cursor-pointer"
           >
             <div className="flex items-center justify-between gap-2">
-              <p className="text-sm font-medium text-emerald-text">Savings balance</p>
+              <p className="text-sm font-medium text-emerald-text">{d.savingsBalance}</p>
               <PiggyBank className="w-4 h-4 text-emerald-brand shrink-0" />
             </div>
             <div className="mt-3">
@@ -503,7 +520,7 @@ export function DashboardView({
           {/* Personal spending balance card */}
           <div className="rounded-2xl bg-navy-900 text-white p-5 sm:p-6 flex flex-col justify-between min-h-[132px]">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-sm text-slate-300">Personal spending balance</p>
+              <p className="text-sm text-slate-300">{d.personalBalance}</p>
               <Wallet className="w-4 h-4 text-blue-400 shrink-0" />
             </div>
             <div className="mt-3">
@@ -515,7 +532,9 @@ export function DashboardView({
                 {formatMoney(finances.personalBalance, cur)}
               </p>
               <p className="mt-1 text-xs text-slate-400 tabular-nums">
-                {splitPcts.personalPct}% of income minus expenses
+                {state.budget.startingBalance > 0
+                  ? `${splitPcts.personalPct}% of income + ${formatMoney(state.budget.startingBalance, cur)} past`
+                  : `${splitPcts.personalPct}% of income minus expenses`}
               </p>
             </div>
           </div>
@@ -527,7 +546,7 @@ export function DashboardView({
             className="text-left rounded-2xl bg-amber-soft border border-amber-brand/30 hover:border-amber-brand/60 p-5 sm:p-6 flex flex-col justify-between min-h-[132px] transition-colors cursor-pointer"
           >
             <div className="flex items-center justify-between gap-2">
-              <p className="text-sm font-medium text-amber-text">Emergency fund balance</p>
+              <p className="text-sm font-medium text-amber-text">{d.emergencyBalance}</p>
               <ShieldCheck className="w-4 h-4 text-amber-brand shrink-0" />
             </div>
             <div className="mt-3">
@@ -535,7 +554,9 @@ export function DashboardView({
                 {formatMoney(finances.emergencyBalance, cur)}
               </p>
               <p className="mt-1 text-xs text-amber-text/80 tabular-nums">
-                {splitPcts.emergencyPct}% of income reserved →
+                {(state.budget.startingEmergency ?? 0) > 0
+                  ? `${splitPcts.emergencyPct}% of income + ${formatMoney(state.budget.startingEmergency ?? 0, cur)} past`
+                  : `${splitPcts.emergencyPct}% of income reserved →`}
               </p>
             </div>
           </button>
@@ -544,7 +565,7 @@ export function DashboardView({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="rounded-2xl bg-surface border border-line p-5 flex flex-col justify-between min-h-[120px]">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-sm text-ink-secondary">Monthly income (Total Income)</p>
+              <p className="text-sm text-ink-secondary">{d.monthlyIncome}</p>
               <ArrowUpRight className="w-4 h-4 text-emerald-brand shrink-0" />
             </div>
             <div className="mt-3">
@@ -557,7 +578,7 @@ export function DashboardView({
 
           <div className="rounded-2xl bg-surface border border-line p-5 flex flex-col justify-between min-h-[120px]">
             <div className="flex items-center justify-between gap-2">
-              <p className="text-sm text-ink-secondary">Monthly expenses</p>
+              <p className="text-sm text-ink-secondary">{d.monthlyExpenses}</p>
               <ArrowDownRight className="w-4 h-4 text-crimson-brand shrink-0" />
             </div>
             <div className="mt-3">
@@ -579,6 +600,8 @@ export function DashboardView({
       {/* Inline Quick AI Coach: log/edit transactions right from the dashboard */}
       <QuickCoachCard
         snapshot={snapshot}
+        language={language}
+        demoMode={demoMode}
         onExecuteAction={onExecuteCoachAction}
         onUndoAction={onUndoCoachAction}
         onSwitchTxAccount={onSwitchCoachTxAccount}
@@ -593,7 +616,7 @@ export function DashboardView({
           <div>
             <div className="flex items-start justify-between gap-4">
               <div>
-                <h2 className="text-base font-semibold text-ink">Daily spending allowance</h2>
+                <h2 className="text-base font-semibold text-ink">{d.dailyAllowance}</h2>
                 <p className="mt-0.5 text-xs text-ink-muted tabular-nums">
                   {finances.allowanceMode === 'weekly'
                     ? `${formatMoney(finances.weeklyAllowance, cur)}/week ÷ 7 days (Custom weekly)`
@@ -937,9 +960,12 @@ export function DashboardView({
                 <Sparkles className="w-4 h-4" />
               </div>
               <div>
-                <h2 className="text-base font-semibold text-ink">AI Financial Insights</h2>
+                <h2 className="text-base font-semibold text-ink">{d.aiInsights}</h2>
                 <p className="text-xs text-ink-muted">
-                  Personalised analysis of your real spending and goals
+                  {d.insightsSub}
+                  {formatProviderAttribution(insightsSource, insightsModel)
+                    ? ` · ${formatProviderAttribution(insightsSource, insightsModel)}`
+                    : ''}
                 </p>
               </div>
             </div>
@@ -954,7 +980,7 @@ export function DashboardView({
               ) : (
                 <RefreshCw className="w-3.5 h-3.5" />
               )}
-              <span>Refresh</span>
+              <span>{d.refresh}</span>
             </button>
           </div>
 
@@ -1039,7 +1065,7 @@ export function DashboardView({
         <section className="rounded-2xl bg-surface border border-line p-6">
           <div className="flex items-center justify-between gap-4 mb-5">
             <div>
-              <h2 className="text-base font-semibold text-ink">Income vs Expenses</h2>
+              <h2 className="text-base font-semibold text-ink">{d.incomeVsExpenses}</h2>
               <p className="text-xs text-ink-muted">Monthly comparison in {cur}</p>
             </div>
             <div className="flex items-center gap-4 text-xs text-ink-secondary">
@@ -1087,7 +1113,7 @@ export function DashboardView({
         <section className="rounded-2xl bg-surface border border-line p-6">
           <div className="flex items-center justify-between gap-4 mb-5">
             <div>
-              <h2 className="text-base font-semibold text-ink">Top categories</h2>
+              <h2 className="text-base font-semibold text-ink">{d.topCategories}</h2>
               <p className="text-xs text-ink-muted">This month’s spending mix</p>
             </div>
             <button
@@ -1136,7 +1162,7 @@ export function DashboardView({
         {/* Savings Goals Preview */}
         <section className="rounded-2xl bg-surface border border-line p-6">
           <div className="flex items-center justify-between gap-3 mb-4">
-            <h2 className="text-base font-semibold text-ink">Savings goals</h2>
+            <h2 className="text-base font-semibold text-ink">{d.savingsGoals}</h2>
             <button
               type="button"
               onClick={() => onNavigate('goals')}
@@ -1178,7 +1204,7 @@ export function DashboardView({
         {/* Recent Transactions */}
         <section className="rounded-2xl bg-surface border border-line p-6">
           <div className="flex items-center justify-between gap-3 mb-4">
-            <h2 className="text-base font-semibold text-ink">Recent transactions</h2>
+            <h2 className="text-base font-semibold text-ink">{d.recentTx}</h2>
             <button
               type="button"
               onClick={onOpenAddTx}
@@ -1219,7 +1245,7 @@ export function DashboardView({
         <section className="rounded-2xl bg-surface border border-line p-6 flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between gap-3 mb-4">
-              <h2 className="text-base font-semibold text-ink">Savings momentum</h2>
+              <h2 className="text-base font-semibold text-ink">{d.savingsMomentum}</h2>
               <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-text tabular-nums">
                 <Trophy className="w-3.5 h-3.5" />
                 Score {finances.monthlySavingsScore}/100

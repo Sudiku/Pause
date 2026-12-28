@@ -1,9 +1,114 @@
+import { getLanguageMeta } from '../../shared/languages.ts';
 import { postApi } from './api.ts';
 import { blobToBase64, pickSupportedAudioMime } from './coachStream.ts';
 
 const TARGET_SAMPLE_RATE = 16_000;
 const LIVE_CHUNK_MS = 3_500;
 const MIN_STOP_BYTES = 11_000; // ~0.34s @ 16kHz mono 16-bit PCM
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+}
+
+export function isBrowserSpeechRecognitionSupported(): boolean {
+  return getSpeechRecognitionCtor() !== null;
+}
+
+export function startBrowserSpeechFallback(options: {
+  languageCode?: string;
+  onChunkTranscript: (text: string) => void;
+  onError?: (message: string) => void;
+  onEnded?: () => void;
+}): LiveDictationSession {
+  const Ctor = getSpeechRecognitionCtor();
+  if (!Ctor) {
+    throw new Error('Browser voice recognition is not supported on this device.');
+  }
+  const recognition = new Ctor();
+  const langMeta = getLanguageMeta(options.languageCode === 'auto' ? 'en-IN' : options.languageCode);
+  recognition.lang = langMeta.speechLang;
+  recognition.continuous = true;
+  recognition.interimResults = false;
+
+  let stopped = false;
+
+  recognition.onresult = (event) => {
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const res = event.results[i];
+      if (res.isFinal) {
+        const text = res[0]?.transcript?.trim();
+        if (text) options.onChunkTranscript(text);
+      }
+    }
+  };
+
+  recognition.onerror = (ev) => {
+    if (stopped) return;
+    if (ev.error === 'not-allowed') {
+      options.onError?.('Microphone permission was denied.');
+    } else if (ev.error && ev.error !== 'no-speech' && ev.error !== 'aborted') {
+      options.onError?.(`Browser dictation error: ${ev.error}`);
+    }
+  };
+
+  recognition.onend = () => {
+    options.onEnded?.();
+  };
+
+  recognition.start();
+
+  return {
+    stop: async () => {
+      stopped = true;
+      try {
+        recognition.stop();
+      } catch {
+        // ignore
+      }
+    },
+    abort: () => {
+      stopped = true;
+      try {
+        recognition.abort();
+      } catch {
+        // ignore
+      }
+    },
+  };
+}
 
 function downsampleTo16kHz(samples: Float32Array, inputRate: number): Int16Array {
   if (inputRate === TARGET_SAMPLE_RATE) {
@@ -52,9 +157,9 @@ function encodeWavBlob(pcmChunks: Int16Array[], sampleRate = TARGET_SAMPLE_RATE)
   writeStr(0, 'RIFF');
   view.setUint32(4, 36 + dataBytes, true);
   writeStr(8, 'WAVEfmt ');
-  view.setUint32(16, 16, true); // PCM subchunk size
-  view.setUint16(20, 1, true); // Linear PCM
-  view.setUint16(22, 1, true); // Mono
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * 2, true);
   view.setUint16(32, 2, true);
@@ -79,26 +184,49 @@ export interface LiveDictationSession {
 
 export interface StartLiveDictationOptions {
   languageCode?: string;
+  sttEngine?: 'dictate' | 'saaras';
+  demoMode?: boolean;
   onChunkTranscript: (text: string) => void;
   onChunkPending?: (pending: boolean) => void;
   onError?: (message: string) => void;
+  onEnded?: () => void;
 }
 
 /**
- * Starts live Sarvam Dictate capture.
+ * Starts live Sarvam STT / Dictate capture.
  * Uses 16 kHz mono WAV segments so text updates cleanly in real time while speaking,
- * with automatic fallback to MediaRecorder if WebAudio is unavailable.
+ * with fallback to Web Speech API in Demo Mode or if WebAudio is unavailable.
  */
 export async function startLiveDictation({
   languageCode = 'auto',
+  sttEngine = 'dictate',
+  demoMode = false,
   onChunkTranscript,
   onChunkPending,
   onError,
+  onEnded,
 }: StartLiveDictationOptions): Promise<LiveDictationSession> {
+  if (demoMode && isBrowserSpeechRecognitionSupported()) {
+    return startBrowserSpeechFallback({
+      languageCode,
+      onChunkTranscript,
+      onError,
+      onEnded,
+    });
+  }
+
   if (
     typeof navigator === 'undefined' ||
     !navigator.mediaDevices?.getUserMedia
   ) {
+    if (isBrowserSpeechRecognitionSupported()) {
+      return startBrowserSpeechFallback({
+        languageCode,
+        onChunkTranscript,
+        onError,
+        onEnded,
+      });
+    }
     throw new Error('Voice dictation is not supported in this browser.');
   }
 
@@ -156,6 +284,7 @@ export async function startLiveDictation({
                   audioBase64,
                   mimeType: actualMime,
                   languageCode,
+                  sttEngine,
                   longRecording: blob.size > 2_000_000,
                 },
                 120_000
@@ -206,6 +335,7 @@ export async function startLiveDictation({
           audioBase64,
           mimeType: 'audio/wav',
           languageCode,
+          sttEngine,
           liveChunk: !isFinal || gotAnyText,
         });
         const transcript = typeof data.transcript === 'string' ? data.transcript.trim() : '';
@@ -215,7 +345,6 @@ export async function startLiveDictation({
         }
       } catch (err) {
         if (!isFinal) {
-          // Keep live stream going cleanly; surface meaningful server errors
           onError?.(err instanceof Error ? err.message : 'Dictation connection interrupted.');
         } else if (!gotAnyText) {
           onError?.(err instanceof Error ? err.message : 'Could not detect speech in that clip.');
@@ -229,7 +358,6 @@ export async function startLiveDictation({
   processor.onaudioprocess = (event) => {
     if (stopped || aborted) return;
     const input = event.inputBuffer.getChannelData(0);
-    // Check if audio has actual signal or is captured cleanly
     pcmBuffer.push(downsampleTo16kHz(input, audioCtx.sampleRate));
   };
 

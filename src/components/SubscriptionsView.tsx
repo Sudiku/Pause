@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Plus, Trash2, AlertCircle } from 'lucide-react';
+import { getUiCopy } from '../../shared/i18n.ts';
+import type { AppLanguageCode } from '../../shared/languages.ts';
 import type { CurrencyCode, SubscriptionItem } from '../../shared/types.ts';
 import { daysUntilDate, formatMoney, formatShortDate, getTodayISO, type ComputedFinances } from '../../shared/finance.ts';
 
@@ -9,6 +11,7 @@ interface SubscriptionsViewProps {
   currency: CurrencyCode;
   onSaveSubscription: (sub: SubscriptionItem, isEdit: boolean) => void;
   onDeleteSubscription: (id: string) => void;
+  language?: AppLanguageCode;
 }
 
 export function SubscriptionsView({
@@ -17,6 +20,7 @@ export function SubscriptionsView({
   currency,
   onSaveSubscription,
   onDeleteSubscription,
+  language = 'en-IN',
 }: SubscriptionsViewProps) {
   const [name, setName] = useState('');
   const [monthlyCost, setMonthlyCost] = useState('');
@@ -59,9 +63,11 @@ export function SubscriptionsView({
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="font-display text-2xl font-bold text-ink tracking-tight">Subscriptions</h1>
+        <h1 className="font-display text-2xl font-bold text-ink tracking-tight">
+          {getUiCopy(language).pages.subscriptions.title}
+        </h1>
         <p className="text-sm text-ink-secondary">
-          Track recurring payments manually and spot subscriptions worth reconsidering.
+          {getUiCopy(language).pages.subscriptions.subtitle}
         </p>
       </div>
 

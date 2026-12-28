@@ -71,6 +71,14 @@ describe('balances and split allocation', () => {
     assert.deepEqual([f.personalBalance, f.savingsBalance, f.emergencyBalance], [5900, 2800, 1700]);
   });
 
+  test('includes startingEmergency in emergencyBalance independently of personal and savings', () => {
+    const f = finances(
+      [tx('2026-03-02', 500, { debitAccount: 'emergency' })],
+      { startingEmergency: 5000, startingSavings: 3000, monthlyIncome: 0 }
+    );
+    assert.deepEqual([f.personalBalance, f.savingsBalance, f.emergencyBalance], [1000, 3000, 4500]);
+  });
+
   test('computes auto daily allowance as personal / 4 / 7 and supports custom limits', () => {
     const f = finances([], { startingBalance: 4000, monthlyIncome: 0 });
     assert.equal(f.autoWeeklyAllowance, 1000);

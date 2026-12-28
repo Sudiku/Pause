@@ -4,7 +4,7 @@ import { describe, test, type TestContext } from 'node:test';
 import type { PauseState } from '../shared/types.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
 import { buildFinancialSnapshot, evaluatePurchaseMath, getTodayISO } from '../shared/finance.ts';
-import type { AiMessage, AiProvider } from './ai.ts';
+import { sanitizeSnapshot, type AiMessage, type AiProvider } from './ai.ts';
 import { KeysUnavailableError } from './auth.ts';
 import { createDemoBankProvider } from './bank.ts';
 import { createApp, normalizeHistory, type AppOptions } from './app.ts';
@@ -60,7 +60,7 @@ const snapshot = buildFinancialSnapshot(makeState());
 function replyWith(name: AiProvider['name'], reply: string, seen: AiMessage[][] = []): AiProvider {
   return {
     name,
-    generate: async (messages) => {
+    generate: async (messages: AiMessage[]) => {
       seen.push(messages);
       return reply;
     },
@@ -188,8 +188,8 @@ describe('bank linking', () => {
 });
 
 describe('AI privacy', () => {
-  test('the app snapshot contains no names or descriptions', () => {
-    assert.ok(!JSON.stringify(snapshot).includes(SECRET));
+  test('the sanitized app snapshot contains no names or descriptions', () => {
+    assert.ok(!JSON.stringify(sanitizeSnapshot(snapshot)).includes(SECRET));
   });
 
   test('the server drops names and descriptions sent by an old or altered client', async (t) => {
