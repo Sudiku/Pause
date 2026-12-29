@@ -29,4 +29,4 @@
 2. **Sign-in limits**: the test login allows 15 tries per address every 15 minutes. Private routes allow 60 rejected sign-ins per address every 15 minutes.
 3. **Failed sign-in log**: one `sign_in_failed` line per failure, with the reason, route, time and a scrambled address. Never log usernames, passwords or tokens.
 4. **Database queries**: PAUSE has no SQL. Use the Firestore SDK with separate path and value arguments, and never build a query from text.
-5. **Debts**: `/users/{userId}/debts` holds planning notes only. Nothing in Debt Deletor may write to transactions, balances or a bank.
+5. **Debts**: `/users/{userId}/debts` holds planning notes only. Nothing in Debt Deleter may write to transactions, balances or a bank.

@@ -103,7 +103,7 @@ const NAV_ITEMS: { id: SectionId; label: string; shortLabel: string; icon: typeo
   { id: 'coach', label: 'AI Financial Coach', shortLabel: 'Coach', icon: Sparkles },
   { id: 'buy', label: 'Before You Buy', shortLabel: 'Check', icon: ShieldCheck },
   { id: 'subscriptions', label: 'Subscriptions', shortLabel: 'Subs', icon: Repeat },
-  { id: 'debt', label: 'Debt Deletor', shortLabel: 'Debt', icon: CreditCard },
+  { id: 'debt', label: 'Debt Deleter', shortLabel: 'Debt', icon: CreditCard },
   { id: 'settings', label: 'Settings', shortLabel: 'Settings', icon: Settings },
 ];
 

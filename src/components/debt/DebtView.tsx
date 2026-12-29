@@ -54,7 +54,7 @@ export function DebtView({
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-bold text-ink tracking-tight">Debt Deletor</h1>
+          <h1 className="font-display text-2xl font-bold text-ink tracking-tight">Debt Deleter</h1>
           <p className="text-sm text-ink-secondary">Plan how to clear what you owe, and see what each purchase costs you.</p>
         </div>
         <p className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-soft text-emerald-text text-xs font-medium">

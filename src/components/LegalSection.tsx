@@ -56,7 +56,7 @@ function PrivacyNotice() {
         items={[
           'Google provides sign-in, stores your account data and supplies the fonts.',
           'Sarvam AI, with Google Gemini as backup, receives what is needed when you use an AI feature. This can include balances, recent transactions and their descriptions, goals, subscriptions, and what you type, say or upload.',
-          'What you enter in Debt Deletor is not sent to AI. If you type it into the coach yourself, it is.',
+          'What you enter in Debt Deleter is not sent to AI. If you type it into the coach yourself, it is.',
         ]}
       />
       <Points
@@ -64,7 +64,7 @@ function PrivacyNotice() {
         items={[
           'Account data: until you delete it. “Clear data” in Settings removes your debts, goals and chats, and up to 150 transactions at a time.',
           'Receipts, documents and recordings: we use them to answer you and do not save the files.',
-          'Bank payments shown in Debt Deletor: only while that screen is open.',
+          'Bank payments shown in Debt Deleter: only while that screen is open.',
           'Settings and bank links in your browser: until you clear your browser data.',
           'Failed sign-in records: until our hosting service deletes its logs.',
           'Google and Sarvam AI keep data for the time set out in their own policies.',
@@ -75,7 +75,7 @@ function PrivacyNotice() {
   );
 }
 
-/** Privacy, cookies, contact details and disclaimer. Shown before sign-in, in Settings and in Debt Deletor. */
+/** Privacy, cookies, contact details and disclaimer. Shown before sign-in, in Settings and in Debt Deleter. */
 export function LegalSection() {
   return (
     <section aria-labelledby="legal-title" className="rounded-2xl bg-surface border border-line p-6">
@@ -99,12 +99,12 @@ export function LegalSection() {
         <p>Google may set its own cookies when you sign in with Google. Its privacy policy covers those.</p>
       </Topic>
       <Topic title="Disclaimer">
-        <p>Debt Deletor is not legal advice.</p>
+        <p>Debt Deleter is not legal advice.</p>
         <p>
           It is not financial advice either. Its dates and interest are estimates based on what you enter, and your
           lender’s figures may differ. Check with your lender or a qualified adviser before you make a big decision.
         </p>
-        <p>Debt Deletor is read-only. It cannot make payments, move money or change your balances.</p>
+        <p>Debt Deleter is read-only. It cannot make payments, move money or change your balances.</p>
       </Topic>
       <Topic title="Contact us">
         <ul className="space-y-1">
