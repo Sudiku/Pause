@@ -68,7 +68,14 @@ import {
   upsertSubscriptionCloud,
   upsertTransactionCloud,
 } from './utils/firestoreSync.ts';
-import { AuthGate } from './components/AuthGate.tsx';
+import {
+  clearJudgeToken,
+  loadJudgeWorkspaceState,
+  resetJudgeWorkspaceState,
+  saveJudgeWorkspaceState,
+  setJudgeToken,
+} from './utils/judgeSession.ts';
+import { AuthGate, type JudgeSessionUser } from './components/AuthGate.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { TransactionsView } from './components/TransactionsView.tsx';
 import { BudgetPlannerView } from './components/BudgetPlannerView.tsx';
@@ -99,6 +106,7 @@ export default function App() {
   const [section, setSection] = useState<SectionId>('dashboard');
   const [state, setState] = useState<PauseState>(() => createEmptyState());
   const [user, setUser] = useState<User | null>(null);
+  const [judgeUser, setJudgeUser] = useState<JudgeSessionUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [cloudLoading, setCloudLoading] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
@@ -146,12 +154,20 @@ export default function App() {
   const metaTimerRef = useRef<number | null>(null);
   const hydratedUidRef = useRef<string | null>(null);
 
+  const isJudgeMode = Boolean(judgeUser);
+  const activeUid = judgeUser?.uid ?? user?.uid ?? null;
+  const activeEmail = judgeUser?.email ?? user?.email ?? null;
+  const activeDisplayName = judgeUser?.displayName ?? user?.displayName ?? null;
+
   // Listen for Google Auth state
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
-      if (!nextUser) {
+      if (nextUser) {
+        clearJudgeToken();
+        setJudgeUser(null);
+      } else if (!judgeUser) {
         if (metaTimerRef.current) window.clearTimeout(metaTimerRef.current);
         hydratedUidRef.current = null;
         setCloudError(null);
@@ -161,7 +177,7 @@ export default function App() {
       }
     });
     return unsub;
-  }, []);
+  }, [judgeUser]);
 
   const hydrateWorkspace = useCallback(async (uid: string) => {
     setCloudLoading(true);
@@ -233,6 +249,10 @@ export default function App() {
   }
 
   function scheduleMetaSync(next: PauseState) {
+    if (isJudgeMode) {
+      saveJudgeWorkspaceState(next);
+      return;
+    }
     const uid = user?.uid;
     if (!uid || hydratedUidRef.current !== uid) return;
     if (metaTimerRef.current) window.clearTimeout(metaTimerRef.current);
@@ -246,7 +266,11 @@ export default function App() {
   function updateState(updater: (prev: PauseState) => PauseState, syncMeta = false) {
     setState((prev) => {
       const next = { ...updater(prev), updatedAt: Date.now() };
-      if (syncMeta) scheduleMetaSync(next);
+      if (isJudgeMode) {
+        saveJudgeWorkspaceState(next);
+      } else if (syncMeta) {
+        scheduleMetaSync(next);
+      }
       return next;
     });
   }
@@ -303,7 +327,9 @@ export default function App() {
         : 'Numbers saved. Monthly income added without splitting yet.'
     );
 
-    if (uid && hydratedUidRef.current === uid) {
+    if (isJudgeMode) {
+      saveJudgeWorkspaceState(next);
+    } else if (uid && hydratedUidRef.current === uid) {
       if (metaTimerRef.current) window.clearTimeout(metaTimerRef.current);
       void saveWorkspaceMeta(uid, next).catch(() => {
         showToast('Could not save numbers to your account. Please try again.');
@@ -342,7 +368,9 @@ export default function App() {
     };
 
     if (metaTimerRef.current) window.clearTimeout(metaTimerRef.current);
-    if (uid && hydratedUidRef.current === uid) {
+    if (isJudgeMode) {
+      saveJudgeWorkspaceState(next);
+    } else if (uid && hydratedUidRef.current === uid) {
       await saveWorkspaceMeta(uid, next);
     }
 
@@ -594,18 +622,18 @@ export default function App() {
       }),
       true
     );
-    const history = readSweepHistory(user?.uid);
-    writeSweepHistory(user?.uid, [
+    const history = readSweepHistory(activeUid ?? undefined);
+    writeSweepHistory(activeUid ?? undefined, [
       ...history,
       { amount: sweep, goalId: null },
     ]);
-    showToast(`Swept ${formatMoney(sweep, state.currency)} from Personal spending to Savings.`);
+    showToast(`Swept ${formatMoney(sweep, state.currency)} from Personal spending to Total savings account.`);
   }
 
   function handleRevertSweep(customAmount?: number) {
     const currentSwept = Math.max(0, Math.round(state.budget.sweptToSavings));
     if (currentSwept <= 0) {
-      writeSweepHistory(user?.uid, []);
+      writeSweepHistory(activeUid ?? undefined, []);
       return;
     }
 
@@ -618,7 +646,7 @@ export default function App() {
 
     // Walk sweep history LIFO so partial or full reverts remain accurate
     // and only reverse goal additions that actually came from older sweeps.
-    const history = readSweepHistory(user?.uid);
+    const history = readSweepHistory(activeUid ?? undefined);
     const nextHistory = [...history];
     const goalDeductions = new Map<string, number>();
     let remainingToMatch = revertAmount;
@@ -641,7 +669,7 @@ export default function App() {
     }
 
     const remainingSweptAfter = Math.max(0, currentSwept - revertAmount);
-    writeSweepHistory(user?.uid, remainingSweptAfter > 0 ? nextHistory : []);
+    writeSweepHistory(activeUid ?? undefined, remainingSweptAfter > 0 ? nextHistory : []);
 
     const updatedGoalsForCloud: SavingsGoal[] = [];
     const nextGoals = state.goals.map((g) => {
@@ -964,7 +992,7 @@ export default function App() {
     if (action.kind !== 'add_transaction' || action.txType !== 'expense') return null;
     const acctLabel =
       nextAccount === 'savings'
-        ? 'Savings'
+        ? 'Total savings account'
         : nextAccount === 'emergency'
           ? 'Emergency funds'
           : 'Personal spending';
@@ -1001,7 +1029,7 @@ export default function App() {
     const isSplit = mode === 'split';
     const acctLabel =
       mode === 'savings'
-        ? 'Savings'
+        ? 'Total savings account'
         : mode === 'emergency'
           ? 'Emergency funds'
           : 'Personal spending';
@@ -1042,9 +1070,9 @@ export default function App() {
   }
 
   async function handleOpenCoachWithThread(thread: CoachChatThread) {
-    if (user?.uid && hydratedUidRef.current === user.uid) {
+    if (activeUid && (isJudgeMode || hydratedUidRef.current === activeUid)) {
       try {
-        await upsertCoachChatCloud(user.uid, thread, true);
+        await upsertCoachChatCloud(activeUid, thread, true);
       } catch {
         // Still navigate to AI Coach
       }
@@ -1066,6 +1094,15 @@ export default function App() {
 
     if (metaTimerRef.current) window.clearTimeout(metaTimerRef.current);
 
+    if (isJudgeMode) {
+      resetJudgeWorkspaceState(empty);
+      writeSweepHistory(judgeUser?.uid, []);
+      setSection('dashboard');
+      setState(empty);
+      showToast('Your account has been cleared. Let’s set up PAUSE again.');
+      return;
+    }
+
     if (user?.uid && hydratedUidRef.current === user.uid) {
       try {
         await clearUserWorkspaceCloud(user.uid, empty, txIds, goalIds, subIds, waitIds);
@@ -1085,11 +1122,28 @@ export default function App() {
     showToast('Your account has been cleared. Let’s set up PAUSE again.');
   }
 
+  function handleJudgeSignIn(session: JudgeSessionUser) {
+    setJudgeToken(session.token, session.expiresAt);
+    setJudgeUser(session);
+    hydratedUidRef.current = session.uid;
+    setCloudError(null);
+    setCloudLoading(false);
+    setState(loadJudgeWorkspaceState());
+    setSection('dashboard');
+    showToast('Signed in with Judge Test Account.');
+  }
+
   async function handleSignOut() {
     if (metaTimerRef.current) window.clearTimeout(metaTimerRef.current);
     hydratedUidRef.current = null;
     setCloudError(null);
     setState(createEmptyState());
+    if (isJudgeMode) {
+      clearJudgeToken();
+      setJudgeUser(null);
+      setSection('dashboard');
+      return;
+    }
     await signOut(auth);
   }
 
@@ -1103,13 +1157,13 @@ export default function App() {
     );
   }
 
-  // Gate 2: Require Google Sign-In before entering PAUSE
-  if (!user) {
-    return <AuthGate />;
+  // Gate 2: Require Google Sign-In or Judge Test Login before entering PAUSE
+  if (!user && !judgeUser) {
+    return <AuthGate onJudgeSignIn={handleJudgeSignIn} />;
   }
 
   // Gate 3: Initial cloud load error
-  if (cloudError && hydratedUidRef.current !== user.uid) {
+  if (!isJudgeMode && cloudError && hydratedUidRef.current !== user?.uid) {
     return (
       <div className="min-h-dvh bg-canvas flex items-center justify-center p-5">
         <div className="max-w-md w-full bg-surface border border-line rounded-3xl p-7 text-center space-y-4">
@@ -1119,7 +1173,7 @@ export default function App() {
           <div className="flex flex-col sm:flex-row gap-2.5 justify-center pt-2">
             <button
               type="button"
-              onClick={() => void hydrateWorkspace(user.uid)}
+              onClick={() => user && void hydrateWorkspace(user.uid)}
               className="min-h-[44px] px-5 rounded-xl bg-emerald-brand hover:bg-emerald-hover text-white text-sm font-medium cursor-pointer"
             >
               Try again
@@ -1138,7 +1192,7 @@ export default function App() {
   }
 
   // Gate 4: Loading private account data on sign-in
-  if (cloudLoading && hydratedUidRef.current !== user.uid) {
+  if (!isJudgeMode && cloudLoading && hydratedUidRef.current !== user?.uid) {
     return (
       <div className="min-h-dvh bg-canvas flex flex-col items-center justify-center gap-3 text-ink px-5 text-center">
         <span className="font-display text-2xl font-bold tracking-tight text-ink">PAUSE</span>
@@ -1153,7 +1207,7 @@ export default function App() {
     return (
       <OnboardingSetupView
         initialCurrency={state.currency}
-        userName={user.displayName}
+        userName={activeDisplayName}
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
         onComplete={handleCompleteOnboarding}
@@ -1213,9 +1267,9 @@ export default function App() {
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
               <p className="text-xs font-medium text-white truncate">
-                {user.displayName || 'Signed in'}
+                {activeDisplayName || 'Signed in'}
               </p>
-              <p className="text-[11px] text-slate-400 truncate">{user.email}</p>
+              <p className="text-[11px] text-slate-400 truncate">{activeEmail}</p>
             </div>
             <button
               type="button"
@@ -1364,7 +1418,7 @@ export default function App() {
 
           {section === 'bank' && (
             <BankView
-              userId={user.uid}
+              userId={activeUid ?? 'judge-test-login'}
               currency={state.currency}
               language={language}
               existingTransactions={state.transactions}
@@ -1399,7 +1453,7 @@ export default function App() {
 
           {section === 'coach' && (
             <AICoachView
-              userId={user.uid}
+              userId={activeUid ?? 'judge-test-login'}
               snapshot={snapshot}
               language={language}
               onChangeLanguage={handleChangeLanguage}
@@ -1453,8 +1507,8 @@ export default function App() {
               language={language}
               demoMode={demoMode}
               health={health}
-              userEmail={user.email}
-              userName={user.displayName}
+              userEmail={activeEmail}
+              userName={activeDisplayName}
               onChangeTheme={setTheme}
               onChangeCurrency={handleChangeCurrency}
               onChangeLanguage={handleChangeLanguage}
@@ -1479,7 +1533,7 @@ export default function App() {
               }}
               onSweepAllowance={(amount) => {
                 handleSweepUnused(amount);
-                showToast(`Moved ${formatMoney(amount, state.currency)} to Savings`);
+                showToast(`Moved ${formatMoney(amount, state.currency)} to Total savings account`);
               }}
             />
           )}

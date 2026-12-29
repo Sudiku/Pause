@@ -591,7 +591,7 @@ export function QuickCoachCard({
         </form>
         <div className="space-y-0.5 text-center">
           <p className="text-[11px] text-ink-muted">
-            Expenses log right away to Personal spending — tap Savings, Personal, or Emergency anytime to switch, or Undo.
+            Expenses log right away to Personal spending — tap Total savings account, Personal, or Emergency anytime to switch, or Undo.
           </p>
           <p className="text-[11px] text-ink-muted/90 font-medium">
             AI Financial Coach can make mistakes. Always verify numbers and make financial decisions yourself.

@@ -41,12 +41,22 @@ export function createFirebaseVerifier(
   };
 }
 
-export function requireUser(verifyToken: VerifyToken) {
+export type FallbackVerifyToken = (token: string) => string | null;
+
+export function requireUser(verifyToken: VerifyToken, fallbackVerifier?: FallbackVerifyToken) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const token = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
     if (!token) {
       res.status(401).json({ error: 'Please sign in to use this feature.' });
       return;
+    }
+    if (fallbackVerifier) {
+      const fallbackUid = fallbackVerifier(token);
+      if (fallbackUid) {
+        res.locals.uid = fallbackUid;
+        next();
+        return;
+      }
     }
     try {
       res.locals.uid = await verifyToken(token);

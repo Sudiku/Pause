@@ -92,6 +92,8 @@ export const PAYMENT_METHODS: PaymentMethod[] = ['Cash', 'Bank transfer', 'Card'
 
 export type DebitAccount = 'personal' | 'savings' | 'emergency';
 
+export type IncomeFrequency = 'monthly' | 'one_time';
+
 export interface Transaction {
   id: string;
   type: TransactionType;
@@ -101,6 +103,7 @@ export interface Transaction {
   date: string; // YYYY-MM-DD
   paymentMethod: PaymentMethod;
   debitAccount?: DebitAccount;
+  incomeFrequency?: IncomeFrequency;
   skipAllocation?: boolean;
   targetAccount?: DebitAccount;
   customSavingsPct?: number;
@@ -411,6 +414,7 @@ export interface FinancialSnapshotPayload {
     description: string;
     amount: number;
     debitAccount?: DebitAccount;
+    incomeFrequency?: IncomeFrequency;
     skipAllocation?: boolean;
     targetAccount?: DebitAccount;
   }[];

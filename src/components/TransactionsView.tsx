@@ -10,6 +10,7 @@ import {
   type BudgetPlan,
   type CurrencyCode,
   type DebitAccount,
+  type IncomeFrequency,
   type PaymentMethod,
   type ScannedReceipt,
   type Transaction,
@@ -76,6 +77,7 @@ export function TransactionsView({
   const [date, setDate] = useState(getTodayISO());
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Card');
   const [debitAccount, setDebitAccount] = useState<DebitAccount>('personal');
+  const [incomeFrequency, setIncomeFrequency] = useState<IncomeFrequency>('one_time');
   const [targetAccount, setTargetAccount] = useState<DebitAccount>('personal');
   const defaultPcts = getEffectiveSplitPcts(budget);
   const [splitMode, setSplitMode] = useState<'auto' | 'none' | 'custom'>('auto');
@@ -96,6 +98,7 @@ export function TransactionsView({
     setDate(getTodayISO());
     setPaymentMethod('Card');
     setDebitAccount('personal');
+    setIncomeFrequency('one_time');
     setTargetAccount('personal');
     setSplitMode('auto');
     setCustomSav(String(pcts.savingsPct));
@@ -128,6 +131,7 @@ export function TransactionsView({
     setDate(tx.date);
     setPaymentMethod(tx.paymentMethod);
     setDebitAccount(tx.debitAccount ?? 'personal');
+    setIncomeFrequency(tx.incomeFrequency === 'monthly' ? 'monthly' : 'one_time');
     setTargetAccount(tx.targetAccount ?? 'personal');
     if (tx.type === 'income' && tx.skipAllocation) {
       setSplitMode('none');
@@ -195,6 +199,7 @@ export function TransactionsView({
       date,
       paymentMethod,
       ...(txType === 'expense' ? { debitAccount } : {}),
+      ...(txType === 'income' ? { incomeFrequency } : {}),
       ...(txType === 'income' && splitMode === 'none'
         ? { skipAllocation: true, targetAccount }
         : {}),
@@ -411,16 +416,17 @@ export function TransactionsView({
                           {tx.category} · {tx.paymentMethod}
                         </p>
                         {tx.type === 'income' && (() => {
+                          const freqTag = tx.incomeFrequency === 'monthly' ? 'Monthly income' : 'One-time income';
                           if (tx.skipAllocation) {
                             const targetLabel =
                               tx.targetAccount === 'savings'
-                                ? 'Savings'
+                                ? 'Total savings account'
                                 : tx.targetAccount === 'emergency'
                                   ? 'Emergency funds'
                                   : 'Personal spending';
                             return (
                               <p className="mt-0.5 text-[11px] text-ink-muted">
-                                No split · 100% to {targetLabel}
+                                {freqTag} · No split · 100% to {targetLabel}
                               </p>
                             );
                           }
@@ -428,7 +434,7 @@ export function TransactionsView({
                           const label = hasCustomTransactionSplit(tx) ? 'Custom split' : 'Split';
                           return (
                             <p className="mt-0.5 text-[11px] text-ink-muted tabular-nums">
-                              {label}: Savings {formatMoney(split.savings, currency)} · Personal {formatMoney(split.personal, currency)} · Emergency {formatMoney(split.emergency, currency)}
+                              {freqTag} · {label}: Total savings account {formatMoney(split.savings, currency)} · Personal {formatMoney(split.personal, currency)} · Emergency {formatMoney(split.emergency, currency)}
                             </p>
                           );
                         })()}
@@ -436,7 +442,7 @@ export function TransactionsView({
                           <p className="mt-0.5 text-[11px] text-ink-muted">
                             Debited from{' '}
                             {tx.debitAccount === 'savings'
-                              ? 'Savings'
+                              ? 'Total savings account'
                               : tx.debitAccount === 'emergency'
                                 ? 'Emergency funds'
                                 : 'Personal spending'}
@@ -612,7 +618,7 @@ export function TransactionsView({
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     {([
                       { id: 'personal', label: 'Personal spending', bal: accountBalances.personal },
-                      { id: 'savings', label: 'Savings', bal: accountBalances.savings },
+                      { id: 'savings', label: 'Total savings account', bal: accountBalances.savings },
                       { id: 'emergency', label: 'Emergency funds', bal: accountBalances.emergency },
                     ] as const).map((acc) => {
                       const active = debitAccount === acc.id;
@@ -659,29 +665,29 @@ export function TransactionsView({
                       : computeAllocationSplit(amtNum, budget);
 
                 return (
-                  <div className="rounded-xl bg-surface-muted/70 border border-line p-3.5 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-ink">Income breakdown</span>
-                      <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-canvas border border-line">
+                  <div className="space-y-3">
+                    <div className="rounded-xl bg-surface-muted/70 border border-line p-3.5 space-y-2.5">
+                      <div>
+                        <span className="block text-xs font-semibold text-ink">
+                          Is this one-time or monthly income?
+                        </span>
+                        <p className="text-[11px] text-ink-muted mt-0.5">
+                          {incomeFrequency === 'one_time'
+                            ? 'One-time income updates your accounts without changing Monthly income on the Dashboard.'
+                            : 'Monthly income adds to your fixed recurring Monthly income on the Dashboard.'}
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-canvas border border-line">
                         {([
-                          { id: 'auto', label: 'Auto' },
-                          { id: 'none', label: 'No split' },
-                          { id: 'custom', label: 'Custom' },
+                          { id: 'one_time', label: 'One-time income' },
+                          { id: 'monthly', label: 'Monthly income' },
                         ] as const).map((opt) => (
                           <button
                             key={opt.id}
                             type="button"
-                            onClick={() => {
-                              setSplitMode(opt.id);
-                              if (opt.id === 'custom' && customTotal === 0) {
-                                setCustomSav(String(pcts.savingsPct));
-                                setCustomPer(String(pcts.personalPct));
-                                setCustomEm(String(pcts.emergencyPct));
-                              }
-                              setFormError(null);
-                            }}
-                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                              splitMode === opt.id
+                            onClick={() => setIncomeFrequency(opt.id)}
+                            className={`min-h-[36px] px-2.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                              incomeFrequency === opt.id
                                 ? 'bg-surface text-ink shadow-sm'
                                 : 'text-ink-muted hover:text-ink'
                             }`}
@@ -692,17 +698,52 @@ export function TransactionsView({
                       </div>
                     </div>
 
-                    {splitMode === 'none' && (
-                      <div className="space-y-2.5">
-                        <p className="text-xs text-ink-secondary">
-                          Choose which account receives 100% of this income:
-                        </p>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div className="rounded-xl bg-surface-muted/70 border border-line p-3.5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-ink">
+                          {incomeFrequency === 'one_time' ? 'Split this income?' : 'Income breakdown'}
+                        </span>
+                        <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-canvas border border-line">
                           {([
-                            { id: 'personal', label: 'Personal spending', bal: accountBalances.personal },
-                            { id: 'savings', label: 'Savings', bal: accountBalances.savings },
-                            { id: 'emergency', label: 'Emergency funds', bal: accountBalances.emergency },
-                          ] as const).map((acc) => {
+                            { id: 'auto', label: incomeFrequency === 'one_time' ? 'Split (Auto)' : 'Auto' },
+                            { id: 'none', label: 'No split' },
+                            { id: 'custom', label: 'Custom' },
+                          ] as const).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => {
+                                setSplitMode(opt.id);
+                                if (opt.id === 'custom' && customTotal === 0) {
+                                  setCustomSav(String(pcts.savingsPct));
+                                  setCustomPer(String(pcts.personalPct));
+                                  setCustomEm(String(pcts.emergencyPct));
+                                }
+                                setFormError(null);
+                              }}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                                splitMode === opt.id
+                                  ? 'bg-surface text-ink shadow-sm'
+                                  : 'text-ink-muted hover:text-ink'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {splitMode === 'none' && (
+                        <div className="space-y-2.5">
+                          <p className="text-xs text-ink-secondary">
+                            Choose which account receives 100% of this income:
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            {([
+                              { id: 'personal', label: 'Personal spending', bal: accountBalances.personal },
+                              { id: 'savings', label: 'Total savings account', bal: accountBalances.savings },
+                              { id: 'emergency', label: 'Emergency funds', bal: accountBalances.emergency },
+                            ] as const).map((acc) => {
                             const active = targetAccount === acc.id;
                             return (
                               <button
@@ -728,72 +769,73 @@ export function TransactionsView({
 
                     {splitMode === 'custom' && (
                       <div className="space-y-2">
-                        <div className="grid grid-cols-3 gap-2">
-                          <div>
-                            <label htmlFor="tx-split-sav" className="block text-[11px] text-ink-muted mb-1">
-                              Savings %
-                            </label>
-                            <input
-                              id="tx-split-sav"
-                              type="number"
-                              min={0}
-                              max={100}
-                              value={customSav}
-                              onChange={(e) => setCustomSav(e.target.value)}
-                              className="w-full min-h-[36px] px-2.5 rounded-lg bg-canvas border border-line text-xs text-ink tabular-nums"
-                            />
-                          </div>
-                          <div>
-                            <label htmlFor="tx-split-per" className="block text-[11px] text-ink-muted mb-1">
-                              Personal %
-                            </label>
-                            <input
-                              id="tx-split-per"
-                              type="number"
-                              min={0}
-                              max={100}
-                              value={customPer}
-                              onChange={(e) => setCustomPer(e.target.value)}
-                              className="w-full min-h-[36px] px-2.5 rounded-lg bg-canvas border border-line text-xs text-ink tabular-nums"
-                            />
-                          </div>
-                          <div>
-                            <label htmlFor="tx-split-em" className="block text-[11px] text-ink-muted mb-1">
-                              Emergency %
-                            </label>
-                            <input
-                              id="tx-split-em"
-                              type="number"
-                              min={0}
-                              max={100}
-                              value={customEm}
-                              onChange={(e) => setCustomEm(e.target.value)}
-                              className="w-full min-h-[36px] px-2.5 rounded-lg bg-canvas border border-line text-xs text-ink tabular-nums"
-                            />
-                          </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <label htmlFor="tx-split-sav" className="block text-[11px] text-ink-muted mb-1">
+                            Total savings %
+                          </label>
+                          <input
+                            id="tx-split-sav"
+                            type="number"
+                            min={0}
+                            max={100}
+                            value={customSav}
+                            onChange={(e) => setCustomSav(e.target.value)}
+                            className="w-full min-h-[36px] px-2.5 rounded-lg bg-canvas border border-line text-xs text-ink tabular-nums"
+                          />
                         </div>
-                        <p className={`text-[11px] font-medium tabular-nums ${customTotal === 100 ? 'text-emerald-text' : 'text-amber-text'}`}>
-                          Total: {customTotal}% {customTotal === 100 ? '(Balanced)' : '(Adjust to 100%)'}
-                        </p>
+                        <div>
+                          <label htmlFor="tx-split-per" className="block text-[11px] text-ink-muted mb-1">
+                            Personal %
+                          </label>
+                          <input
+                            id="tx-split-per"
+                            type="number"
+                            min={0}
+                            max={100}
+                            value={customPer}
+                            onChange={(e) => setCustomPer(e.target.value)}
+                            className="w-full min-h-[36px] px-2.5 rounded-lg bg-canvas border border-line text-xs text-ink tabular-nums"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="tx-split-em" className="block text-[11px] text-ink-muted mb-1">
+                            Emergency %
+                          </label>
+                          <input
+                            id="tx-split-em"
+                            type="number"
+                            min={0}
+                            max={100}
+                            value={customEm}
+                            onChange={(e) => setCustomEm(e.target.value)}
+                            className="w-full min-h-[36px] px-2.5 rounded-lg bg-canvas border border-line text-xs text-ink tabular-nums"
+                          />
+                        </div>
                       </div>
-                    )}
+                      <p className={`text-[11px] font-medium tabular-nums ${customTotal === 100 ? 'text-emerald-text' : 'text-amber-text'}`}>
+                        Total: {customTotal}% {customTotal === 100 ? '(Balanced)' : '(Adjust to 100%)'}
+                      </p>
+                    </div>
+                  )}
 
-                    {hasAmt && splitMode !== 'none' && (
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-line text-xs tabular-nums">
-                        <div className="flex sm:flex-col items-center sm:items-start justify-between gap-1 text-emerald-text">
-                          <span>Savings ({splitMode === 'custom' ? sPct : pcts.savingsPct}%)</span>
-                          <span className="font-semibold">{formatMoney(preview.savings, currency)}</span>
-                        </div>
-                        <div className="flex sm:flex-col items-center sm:items-start justify-between gap-1 text-ink-secondary">
-                          <span>Personal ({splitMode === 'custom' ? pPct : pcts.personalPct}%)</span>
-                          <span className="font-semibold text-ink">{formatMoney(preview.personal, currency)}</span>
-                        </div>
-                        <div className="flex sm:flex-col items-center sm:items-start justify-between gap-1 text-amber-text">
-                          <span>Emergency ({splitMode === 'custom' ? ePct : pcts.emergencyPct}%)</span>
-                          <span className="font-semibold">{formatMoney(preview.emergency, currency)}</span>
-                        </div>
+                  {hasAmt && splitMode !== 'none' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-line text-xs tabular-nums">
+                      <div className="flex sm:flex-col items-center sm:items-start justify-between gap-1 text-emerald-text">
+                        <span>Total savings ({splitMode === 'custom' ? sPct : pcts.savingsPct}%)</span>
+                        <span className="font-semibold">{formatMoney(preview.savings, currency)}</span>
                       </div>
-                    )}
+                      <div className="flex sm:flex-col items-center sm:items-start justify-between gap-1 text-ink-secondary">
+                        <span>Personal ({splitMode === 'custom' ? pPct : pcts.personalPct}%)</span>
+                        <span className="font-semibold text-ink">{formatMoney(preview.personal, currency)}</span>
+                      </div>
+                      <div className="flex sm:flex-col items-center sm:items-start justify-between gap-1 text-amber-text">
+                        <span>Emergency ({splitMode === 'custom' ? ePct : pcts.emergencyPct}%)</span>
+                        <span className="font-semibold">{formatMoney(preview.emergency, currency)}</span>
+                      </div>
+                    </div>
+                  )}
+                    </div>
                   </div>
                 );
               })()}

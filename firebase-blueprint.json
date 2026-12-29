@@ -64,6 +64,7 @@
         "date": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
         "paymentMethod": { "type": "string", "enum": ["Cash", "Bank transfer", "Card"] },
         "debitAccount": { "type": "string", "enum": ["personal", "savings", "emergency"] },
+        "incomeFrequency": { "type": "string", "enum": ["monthly", "one_time"] },
         "skipAllocation": { "type": "boolean" },
         "targetAccount": { "type": "string", "enum": ["personal", "savings", "emergency"] },
         "customSavingsPct": { "type": "number" },

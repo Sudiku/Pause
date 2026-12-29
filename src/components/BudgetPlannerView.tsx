@@ -42,7 +42,7 @@ export function BudgetPlannerView({
   const totalPct = splitPcts.savingsPct + splitPcts.personalPct + splitPcts.emergencyPct;
 
   const pieData = [
-    { name: 'Savings', value: finances.budgetAmounts.savings, color: BUCKET_COLORS.savings },
+    { name: 'Total savings account', value: finances.budgetAmounts.savings, color: BUCKET_COLORS.savings },
     { name: 'Personal spending', value: finances.budgetAmounts.personal, color: BUCKET_COLORS.personal },
     { name: 'Emergency funds', value: finances.budgetAmounts.emergency, color: BUCKET_COLORS.emergency },
   ].filter((d) => d.value > 0);
@@ -109,7 +109,7 @@ export function BudgetPlannerView({
     actual?: number;
     color: string;
   }[] = [
-    { key: 'savingsPct', label: 'Savings', pct: splitPcts.savingsPct, amount: finances.budgetAmounts.savings, color: BUCKET_COLORS.savings },
+    { key: 'savingsPct', label: 'Total savings account', pct: splitPcts.savingsPct, amount: finances.budgetAmounts.savings, color: BUCKET_COLORS.savings },
     { key: 'personalPct', label: 'Personal spending', pct: splitPcts.personalPct, amount: finances.budgetAmounts.personal, actual: finances.actualPersonal, color: BUCKET_COLORS.personal },
     { key: 'emergencyPct', label: 'Emergency funds', pct: splitPcts.emergencyPct, amount: finances.budgetAmounts.emergency, color: BUCKET_COLORS.emergency },
   ];
@@ -175,7 +175,7 @@ export function BudgetPlannerView({
               className="w-full min-h-[44px] px-3.5 rounded-xl bg-canvas border border-line text-sm font-medium text-ink tabular-nums"
             />
             <p className="mt-1 text-xs text-ink-muted tabular-nums">
-              Separate savings account · Live: {formatMoney(finances.savingsBalance, currency)}
+              Total savings account · Live: {formatMoney(finances.savingsBalance, currency)}
             </p>
           </div>
           <div>
@@ -254,13 +254,13 @@ export function BudgetPlannerView({
                 <p className="text-xs text-ink-muted tabular-nums">
                   {!budget.splitMonthlyIncome && finances.plannedIncome > 0
                     ? finances.txMonthlyIncome > 0
-                      ? `Planned ${formatMoney(finances.plannedIncome, currency)} not split · ${formatMoney(finances.txMonthlyIncome, currency)} logged`
-                      : `Planned ${formatMoney(finances.plannedIncome, currency)} saved in Monthly income (No split)`
+                      ? `Fixed ${formatMoney(finances.plannedIncome, currency)} not split · ${formatMoney(finances.txMonthlyIncome, currency)} logged`
+                      : `Fixed ${formatMoney(finances.plannedIncome, currency)} saved in Monthly income (No split)`
                     : finances.txMonthlyIncome > 0 && finances.plannedIncome > 0
-                      ? `Based on ${formatMoney(finances.monthlyIncome, currency)} (${formatMoney(finances.plannedIncome, currency)} fixed + ${formatMoney(finances.txMonthlyIncome, currency)} logged)`
+                      ? `Fixed ${formatMoney(finances.monthlyIncome, currency)} + ${formatMoney(finances.txOneTimeIncome, currency)} one-time`
                       : finances.plannedIncome === 0 && finances.txMonthlyIncome > 0
-                        ? `Based on ${formatMoney(finances.monthlyIncome, currency)} income logged this month`
-                        : `Based on ${formatMoney(finances.monthlyIncome, currency)} monthly income`}
+                        ? `Based on ${formatMoney(finances.txMonthlyIncome, currency)} income logged this month`
+                        : `Based on ${formatMoney(finances.monthlyIncome, currency)} fixed monthly income`}
                 </p>
               </div>
               <span
@@ -617,7 +617,7 @@ export function BudgetPlannerView({
                 : isCustom ? Math.max(0, tx.customEmergencyPct ?? 0) : splitPcts.emergencyPct;
               const noSplitLabel =
                 noSplitTarget === 'savings'
-                  ? 'Savings'
+                  ? 'Total savings account'
                   : noSplitTarget === 'emergency'
                     ? 'Emergency funds'
                     : 'Personal spending';
@@ -627,7 +627,7 @@ export function BudgetPlannerView({
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-ink truncate">{tx.description}</p>
                       <p className="text-xs text-ink-muted">
-                        {formatShortDate(tx.date)} · {tx.category}
+                        {formatShortDate(tx.date)} · {tx.category} · {tx.incomeFrequency === 'monthly' ? 'Monthly income' : 'One-time income'}
                         {tx.skipAllocation ? ` · No split (${noSplitLabel})` : isCustom ? ' · Custom split' : ''}
                       </p>
                     </div>
@@ -637,7 +637,7 @@ export function BudgetPlannerView({
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
                     <div className="rounded-xl bg-canvas border border-line px-3 py-2">
-                      <p className="text-ink-muted">Savings ({sPct}%)</p>
+                      <p className="text-ink-muted">Total savings account ({sPct}%)</p>
                       <p className="font-semibold text-emerald-brand tabular-nums mt-0.5">
                         {formatMoney(split.savings, currency)}
                       </p>

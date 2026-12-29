@@ -213,9 +213,16 @@ export async function loadOrCreateUserWorkspace(uid: string): Promise<PauseState
       getDocs(query(collection(db, 'users', uid, 'waiting'), where('ownerId', '==', uid), limit(50))),
     ]);
 
+    const freqFallbackMap = readIncomeFreqFallbackMap(uid);
     const transactions: Transaction[] = txSnap.docs
       .map((item) => {
         const x = item.data();
+        const remoteFreq =
+          x.incomeFrequency === 'monthly' || x.incomeFrequency === 'one_time'
+            ? x.incomeFrequency
+            : undefined;
+        const fallbackFreq = x.type === 'income' ? freqFallbackMap[item.id] : undefined;
+        const incomeFrequency = remoteFreq ?? fallbackFreq;
         return {
           id: item.id,
           type: x.type === 'income' ? 'income' : 'expense',
@@ -227,6 +234,7 @@ export async function loadOrCreateUserWorkspace(uid: string): Promise<PauseState
           ...(x.debitAccount === 'savings' || x.debitAccount === 'emergency' || x.debitAccount === 'personal'
             ? { debitAccount: x.debitAccount }
             : {}),
+          ...(incomeFrequency ? { incomeFrequency } : {}),
           ...(typeof x.skipAllocation === 'boolean' ? { skipAllocation: x.skipAllocation } : {}),
           ...(x.targetAccount === 'savings' || x.targetAccount === 'emergency' || x.targetAccount === 'personal'
             ? { targetAccount: x.targetAccount }
@@ -456,8 +464,44 @@ export async function saveWorkspaceMeta(uid: string, state: PauseState): Promise
   }
 }
 
+function readIncomeFreqFallbackMap(uid: string): Record<string, 'monthly' | 'one_time'> {
+  try {
+    const raw = localStorage.getItem(`pause_income_freq_${uid}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, 'monthly' | 'one_time'> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v === 'monthly' || v === 'one_time') out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeIncomeFreqFallback(uid: string, txId: string, freq?: 'monthly' | 'one_time'): void {
+  try {
+    const map = readIncomeFreqFallbackMap(uid);
+    if (freq) {
+      map[txId] = freq;
+    } else {
+      delete map[txId];
+    }
+    localStorage.setItem(`pause_income_freq_${uid}`, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function upsertTransactionCloud(uid: string, tx: Transaction, isEdit: boolean): Promise<void> {
   const path = `users/${uid}/transactions/${tx.id}`;
+  const validFreq =
+    tx.type === 'income' && (tx.incomeFrequency === 'monthly' || tx.incomeFrequency === 'one_time')
+      ? tx.incomeFrequency
+      : undefined;
+  writeIncomeFreqFallback(uid, tx.id, validFreq);
+
   try {
     const hasCustomSplit =
       tx.type === 'income' &&
@@ -466,45 +510,66 @@ export async function upsertTransactionCloud(uid: string, tx: Transaction, isEdi
         typeof tx.customPersonalPct === 'number' ||
         typeof tx.customEmergencyPct === 'number');
 
+    const editPayload: Record<string, unknown> = {
+      type: tx.type,
+      category: safeStr(tx.category, 40, 'Other'),
+      amount: clamp(tx.amount, 0.01, 100_000_000),
+      description: safeStr(tx.description, 160, 'Transaction'),
+      date: safeDate(tx.date, getTodayISO()),
+      paymentMethod: tx.paymentMethod,
+      debitAccount: tx.type === 'expense' && tx.debitAccount ? tx.debitAccount : deleteField(),
+      incomeFrequency: validFreq ? validFreq : deleteField(),
+      skipAllocation: tx.type === 'income' && Boolean(tx.skipAllocation) ? true : deleteField(),
+      targetAccount:
+        tx.type === 'income' && tx.skipAllocation && tx.targetAccount ? tx.targetAccount : deleteField(),
+      customSavingsPct: hasCustomSplit ? clamp(tx.customSavingsPct ?? 0, 0, 100) : deleteField(),
+      customPersonalPct: hasCustomSplit ? clamp(tx.customPersonalPct ?? 0, 0, 100) : deleteField(),
+      customEmergencyPct: hasCustomSplit ? clamp(tx.customEmergencyPct ?? 0, 0, 100) : deleteField(),
+    };
+
+    const createPayload: Record<string, unknown> = {
+      ownerId: uid,
+      type: tx.type,
+      category: safeStr(tx.category, 40, 'Other'),
+      amount: clamp(tx.amount, 0.01, 100_000_000),
+      description: safeStr(tx.description, 160, 'Transaction'),
+      date: safeDate(tx.date, getTodayISO()),
+      paymentMethod: tx.paymentMethod,
+      ...(tx.type === 'expense' && tx.debitAccount ? { debitAccount: tx.debitAccount } : {}),
+      ...(validFreq ? { incomeFrequency: validFreq } : {}),
+      ...(tx.type === 'income' && tx.skipAllocation ? { skipAllocation: true } : {}),
+      ...(tx.type === 'income' && tx.skipAllocation && tx.targetAccount
+        ? { targetAccount: tx.targetAccount }
+        : {}),
+      ...(hasCustomSplit
+        ? {
+            customSavingsPct: clamp(tx.customSavingsPct ?? 0, 0, 100),
+            customPersonalPct: clamp(tx.customPersonalPct ?? 0, 0, 100),
+            customEmergencyPct: clamp(tx.customEmergencyPct ?? 0, 0, 100),
+          }
+        : {}),
+      createdAt: serverTimestamp(),
+    };
+
+    const ref = doc(db, 'users', uid, 'transactions', tx.id);
     if (isEdit) {
-      await updateDoc(doc(db, 'users', uid, 'transactions', tx.id), {
-        type: tx.type,
-        category: safeStr(tx.category, 40, 'Other'),
-        amount: clamp(tx.amount, 0.01, 100_000_000),
-        description: safeStr(tx.description, 160, 'Transaction'),
-        date: safeDate(tx.date, getTodayISO()),
-        paymentMethod: tx.paymentMethod,
-        debitAccount: tx.type === 'expense' && tx.debitAccount ? tx.debitAccount : deleteField(),
-        skipAllocation: tx.type === 'income' && Boolean(tx.skipAllocation) ? true : deleteField(),
-        targetAccount:
-          tx.type === 'income' && tx.skipAllocation && tx.targetAccount ? tx.targetAccount : deleteField(),
-        customSavingsPct: hasCustomSplit ? clamp(tx.customSavingsPct ?? 0, 0, 100) : deleteField(),
-        customPersonalPct: hasCustomSplit ? clamp(tx.customPersonalPct ?? 0, 0, 100) : deleteField(),
-        customEmergencyPct: hasCustomSplit ? clamp(tx.customEmergencyPct ?? 0, 0, 100) : deleteField(),
-      });
+      try {
+        await updateDoc(ref, editPayload);
+      } catch (editErr) {
+        if (!isPermissionDeniedError(editErr)) throw editErr;
+        const legacyPayload = { ...editPayload };
+        delete legacyPayload.incomeFrequency;
+        await updateDoc(ref, legacyPayload);
+      }
     } else {
-      await setDoc(doc(db, 'users', uid, 'transactions', tx.id), {
-        ownerId: uid,
-        type: tx.type,
-        category: safeStr(tx.category, 40, 'Other'),
-        amount: clamp(tx.amount, 0.01, 100_000_000),
-        description: safeStr(tx.description, 160, 'Transaction'),
-        date: safeDate(tx.date, getTodayISO()),
-        paymentMethod: tx.paymentMethod,
-        ...(tx.type === 'expense' && tx.debitAccount ? { debitAccount: tx.debitAccount } : {}),
-        ...(tx.type === 'income' && tx.skipAllocation ? { skipAllocation: true } : {}),
-        ...(tx.type === 'income' && tx.skipAllocation && tx.targetAccount
-          ? { targetAccount: tx.targetAccount }
-          : {}),
-        ...(hasCustomSplit
-          ? {
-              customSavingsPct: clamp(tx.customSavingsPct ?? 0, 0, 100),
-              customPersonalPct: clamp(tx.customPersonalPct ?? 0, 0, 100),
-              customEmergencyPct: clamp(tx.customEmergencyPct ?? 0, 0, 100),
-            }
-          : {}),
-        createdAt: serverTimestamp(),
-      });
+      try {
+        await setDoc(ref, createPayload);
+      } catch (createErr) {
+        if (!isPermissionDeniedError(createErr)) throw createErr;
+        const legacyPayload = { ...createPayload };
+        delete legacyPayload.incomeFrequency;
+        await setDoc(ref, legacyPayload);
+      }
     }
   } catch (error) {
     handleFirestoreError(error, isEdit ? OperationType.UPDATE : OperationType.CREATE, path);
@@ -807,7 +872,31 @@ function sanitizeCoachActions(raw: unknown): CoachAction[] | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+const JUDGE_CHATS_KEY = 'pause_judge_coach_chats_v1';
+
+function readJudgeCoachChats(): CoachChatThread[] {
+  try {
+    const raw = localStorage.getItem(JUDGE_CHATS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as CoachChatThread[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeJudgeCoachChats(list: CoachChatThread[]): void {
+  try {
+    localStorage.setItem(JUDGE_CHATS_KEY, JSON.stringify(list.slice(0, 40)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function loadCoachChatsCloud(uid: string): Promise<CoachChatThread[]> {
+  if (uid === 'judge-test-login') {
+    return readJudgeCoachChats().sort((a, b) => b.updatedAt - a.updatedAt);
+  }
   try {
     const snap = await getDocs(
       query(collection(db, 'users', uid, 'coachChats'), where('ownerId', '==', uid), limit(40))
@@ -878,6 +967,19 @@ export async function upsertCoachChatCloud(
   const title = safeStr(chat.title, 80, 'New chat');
   const updatedAtMs = clamp(chat.updatedAt, 1, 4_102_444_800_000);
 
+  if (uid === 'judge-test-login') {
+    const list = readJudgeCoachChats();
+    const nextChat: CoachChatThread = { ...chat, title, messages: trimmed, updatedAt: updatedAtMs };
+    const idx = list.findIndex((c) => c.id === chat.id);
+    if (idx >= 0) {
+      list[idx] = nextChat;
+    } else {
+      list.unshift(nextChat);
+    }
+    writeJudgeCoachChats(list);
+    return;
+  }
+
   try {
     if (isNew) {
       await setDoc(doc(db, 'users', uid, 'coachChats', chat.id), {
@@ -914,6 +1016,10 @@ export async function upsertCoachChatCloud(
 }
 
 export async function deleteCoachChatCloud(uid: string, id: string): Promise<void> {
+  if (uid === 'judge-test-login') {
+    writeJudgeCoachChats(readJudgeCoachChats().filter((c) => c.id !== id));
+    return;
+  }
   try {
     await deleteDoc(doc(db, 'users', uid, 'coachChats', id));
   } catch (error) {

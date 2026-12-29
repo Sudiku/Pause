@@ -15,12 +15,12 @@ import { formatMoney } from '../utils/finance.ts';
 
 const ACCOUNT_OPTIONS: { id: DebitAccount; label: string; shortLabel: string; Icon: typeof Wallet }[] = [
   { id: 'personal', label: 'Personal spending', shortLabel: 'Personal', Icon: Wallet },
-  { id: 'savings', label: 'Savings', shortLabel: 'Savings', Icon: PiggyBank },
+  { id: 'savings', label: 'Total savings account', shortLabel: 'Total savings', Icon: PiggyBank },
   { id: 'emergency', label: 'Emergency funds', shortLabel: 'Emergency', Icon: ShieldCheck },
 ];
 
 export function formatAccountLabel(account?: DebitAccount): string {
-  if (account === 'savings') return 'Savings';
+  if (account === 'savings') return 'Total savings account';
   if (account === 'emergency') return 'Emergency funds';
   return 'Personal spending';
 }

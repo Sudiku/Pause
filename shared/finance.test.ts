@@ -93,6 +93,34 @@ describe('balances and split allocation', () => {
     assert.equal(customDaily.dailyAllowance, 250);
     assert.equal(customDaily.weeklyAllowance, 1750);
   });
+
+  test('one-time income updates account balances without changing fixed monthlyIncome', () => {
+    const f = finances(
+      [
+        tx('2026-03-05', 5000, {
+          type: 'income',
+          category: 'Freelance Income',
+          incomeFrequency: 'one_time',
+          skipAllocation: true,
+          targetAccount: 'savings',
+        }),
+        tx('2026-03-10', 2000, {
+          type: 'income',
+          category: 'Salary',
+          incomeFrequency: 'monthly',
+        }),
+      ],
+      { monthlyIncome: 10_000, splitMonthlyIncome: false }
+    );
+    // Dashboard monthlyIncome = fixed 10,000 + monthly-frequency 2,000 (ignores 5,000 one-time)
+    assert.equal(f.monthlyIncome, 12_000);
+    assert.equal(f.txOneTimeIncome, 5000);
+    assert.equal(f.txRecurringMonthlyIncome, 2000);
+    // One-time 5,000 still credited to Total savings account + 30% of 2,000 = 5,600
+    assert.equal(f.savingsBalance, 5600);
+    // Personal = starting 1,000 + 50% of 2,000 = 2,000
+    assert.equal(f.personalBalance, 2000);
+  });
 });
 
 test('computeGoalSchedule works out weekly savings independently of savings balance', () => {

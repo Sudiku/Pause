@@ -142,6 +142,8 @@ export interface ComputedFinances {
   monthTransactions: Transaction[];
   monthlyIncome: number;
   txMonthlyIncome: number;
+  txRecurringMonthlyIncome: number;
+  txOneTimeIncome: number;
   monthlyExpenses: number;
   monthlyNetSavings: number;
   monthlySavingsRate: number;
@@ -215,17 +217,23 @@ export function computeFinances(state: PauseState): ComputedFinances {
     return alreadyLogged ? sum : sum + sub.monthlyCost;
   }, 0);
 
-  const txMonthlyIncome = monthTransactions
-    .filter((tx) => tx.type === 'income')
+  const monthIncomeTxs = monthTransactions.filter((tx) => tx.type === 'income');
+  const txMonthlyIncome = monthIncomeTxs.reduce((sum, tx) => sum + tx.amount, 0);
+  const txRecurringMonthlyIncome = monthIncomeTxs
+    .filter((tx) => tx.incomeFrequency === 'monthly')
+    .reduce((sum, tx) => sum + tx.amount, 0);
+  const txOneTimeIncome = monthIncomeTxs
+    .filter((tx) => tx.incomeFrequency !== 'monthly')
     .reduce((sum, tx) => sum + tx.amount, 0);
 
   const sourcesSum = state.budget.incomeSources.reduce((s, src) => s + Math.max(0, src.amount), 0);
   const plannedIncome = Math.max(0, state.budget.monthlyIncome > 0 ? state.budget.monthlyIncome : sourcesSum);
 
-  // Total cash received for the month = fixed monthly income + income transactions logged this month
-  const monthlyIncome = plannedIncome + txMonthlyIncome;
-  const extraMonthlyIncome = txMonthlyIncome;
-  const allocationIncome = monthlyIncome;
+  // Dashboard Monthly income only counts fixed recurring monthly income (never one-time receipts).
+  // One-time income still flows into account balances via Split / No split below.
+  const monthlyIncome = plannedIncome + txRecurringMonthlyIncome;
+  const extraMonthlyIncome = txRecurringMonthlyIncome;
+  const allocationIncome = plannedIncome + txMonthlyIncome;
 
   const txMonthlyExpenses = monthTransactions
     .filter((tx) => tx.type === 'expense')
@@ -447,6 +455,8 @@ export function computeFinances(state: PauseState): ComputedFinances {
     monthTransactions,
     monthlyIncome,
     txMonthlyIncome,
+    txRecurringMonthlyIncome,
+    txOneTimeIncome,
     monthlyExpenses,
     monthlyNetSavings,
     monthlySavingsRate,
@@ -553,6 +563,7 @@ export function buildFinancialSnapshot(state: PauseState): FinancialSnapshotPayl
         description: t.description,
         amount: t.amount,
         ...(t.type === 'expense' && t.debitAccount ? { debitAccount: t.debitAccount } : {}),
+        ...(t.type === 'income' && t.incomeFrequency ? { incomeFrequency: t.incomeFrequency } : {}),
         ...(t.type === 'income' && t.skipAllocation ? { skipAllocation: true } : {}),
         ...(t.type === 'income' && t.skipAllocation && t.targetAccount
           ? { targetAccount: t.targetAccount }

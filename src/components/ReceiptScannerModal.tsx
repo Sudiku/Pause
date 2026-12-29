@@ -440,7 +440,7 @@ export function ReceiptScannerModal({
                 {(
                   [
                     { id: 'personal', label: 'Personal', balance: accountBalances.personal },
-                    { id: 'savings', label: 'Savings', balance: accountBalances.savings },
+                    { id: 'savings', label: 'Total savings account', balance: accountBalances.savings },
                     { id: 'emergency', label: 'Emergency', balance: accountBalances.emergency },
                   ] as const
                 ).map((acc) => (

@@ -1,5 +1,6 @@
 import type { AiProviderSource } from '../../shared/types.ts';
 import { auth } from '../firebase.ts';
+import { getJudgeToken } from './judgeSession.ts';
 
 const REQUEST_TIMEOUT_MS = 45_000;
 
@@ -73,6 +74,13 @@ export function formatProviderAttribution(
 }
 
 export async function getAuthHeaders(): Promise<Record<string, string>> {
+  const judgeToken = getJudgeToken();
+  if (judgeToken) {
+    return {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${judgeToken}`,
+    };
+  }
   const user = auth.currentUser;
   if (!user) {
     throw new Error('Please sign in to use this feature.');

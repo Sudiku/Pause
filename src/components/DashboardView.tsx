@@ -307,7 +307,7 @@ export function DashboardView({
               </div>
               <div>
                 <label htmlFor="setup-sav" className="block text-xs font-medium text-ink-secondary mb-1.5">
-                  Savings account ({cur})
+                  Total savings account ({cur})
                 </label>
                 <input
                   id="setup-sav"
@@ -323,7 +323,7 @@ export function DashboardView({
               </div>
               <div>
                 <label htmlFor="setup-inc" className="block text-xs font-medium text-ink-secondary mb-1.5">
-                  Monthly income ({cur})
+                  Fixed monthly income ({cur})
                 </label>
                 <input
                   id="setup-inc"
@@ -572,7 +572,7 @@ export function DashboardView({
               <p className="font-display text-2xl font-bold text-ink tracking-tight tabular-nums">
                 {formatMoney(finances.monthlyIncome, cur)}
               </p>
-              <p className="mt-1 text-xs text-ink-muted">Current month</p>
+              <p className="mt-1 text-xs text-ink-muted">Fixed recurring income</p>
             </div>
           </div>
 
@@ -843,7 +843,7 @@ export function DashboardView({
                 <p className="text-[11px] text-ink-muted tabular-nums">
                   {sweepPanel === 'sweep'
                     ? `Available in Personal spending: ${formatMoney(finances.personalBalance, cur)}`
-                    : `Currently swept to Savings: ${formatMoney(state.budget.sweptToSavings, cur)}`}
+                    : `Currently swept to Total savings account: ${formatMoney(state.budget.sweptToSavings, cur)}`}
                 </p>
 
                 <div className="flex flex-wrap items-center gap-2">

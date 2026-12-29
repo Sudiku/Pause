@@ -229,10 +229,10 @@ export function OnboardingSetupView({
                     htmlFor="ob-monthly-income"
                     className="block text-sm font-semibold text-ink mb-1"
                   >
-                    Monthly Income
+                    Fixed Monthly Income
                   </label>
                   <p className="text-xs text-ink-muted mb-2 leading-relaxed">
-                    The total amount of money you earn each month after taxes.
+                    Your recurring monthly income after taxes. One-time income can be logged later without changing this.
                   </p>
                   <div className="relative">
                     <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-medium text-ink-muted pointer-events-none">
@@ -287,10 +287,10 @@ export function OnboardingSetupView({
                     htmlFor="ob-savings-money"
                     className="block text-sm font-semibold text-ink mb-1"
                   >
-                    Savings Money
+                    Total savings account
                   </label>
                   <p className="text-xs text-ink-muted mb-2 leading-relaxed">
-                    Money you set aside each month for future goals, big purchases, or long-term plans.
+                    Your total savings balance, including any past savings plus money set aside for future goals.
                   </p>
                   <div className="relative">
                     <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-medium text-ink-muted pointer-events-none">
@@ -392,7 +392,7 @@ export function OnboardingSetupView({
                         Where should 100% of your monthly income go?
                       </p>
                       <p className="text-xs text-ink-muted mt-0.5">
-                        Your starting Spending, Savings, and Emergency balances entered above will all be kept too.
+                        Your starting Spending, Total savings account, and Emergency balances entered above will all be kept too.
                       </p>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -407,7 +407,7 @@ export function OnboardingSetupView({
                           },
                           {
                             id: 'savings',
-                            label: 'Savings',
+                            label: 'Total savings account',
                             icon: PiggyBank,
                             total: finalSavings,
                             activeClass: 'border-emerald-brand bg-emerald-soft/60 text-emerald-text',
@@ -527,7 +527,7 @@ export function OnboardingSetupView({
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between gap-3">
                           <label htmlFor="ob-pct-savings" className="text-sm font-medium text-ink">
-                            Savings (%)
+                            Total savings account (%)
                           </label>
                           <div className="flex items-center gap-2.5">
                             <span className="text-xs font-semibold text-emerald-brand tabular-nums">
@@ -632,7 +632,7 @@ export function OnboardingSetupView({
 
                     {incomeNum === 0 ? (
                       <p className="text-xs text-ink-muted">
-                        Tip: enter your Monthly Income above to preview how much gets added to each bucket.
+                        Tip: enter your Fixed Monthly Income above to preview how much gets added to each account.
                       </p>
                     ) : (
                       <p className="text-xs text-ink-muted">
@@ -684,7 +684,7 @@ export function OnboardingSetupView({
                     ? `Split ${pPct}/${sPct}/${ePct}%`
                     : `100% → ${
                         noSplitTarget === 'savings'
-                          ? 'Savings'
+                          ? 'Total savings account'
                           : noSplitTarget === 'emergency'
                             ? 'Emergency'
                             : 'Personal'
@@ -705,7 +705,7 @@ export function OnboardingSetupView({
                 )}
               </div>
               <div className="rounded-xl bg-surface border border-line px-4 py-3">
-                <p className="text-[11px] font-medium text-ink-muted">Savings</p>
+                <p className="text-[11px] font-medium text-ink-muted">Total savings account</p>
                 <p className="text-sm font-bold text-emerald-brand tabular-nums mt-0.5">
                   {formatMoney(finalSavings, currency)}
                 </p>

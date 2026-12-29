@@ -80,7 +80,7 @@ service cloud.firestore {
 
     function isValidTransaction(data, userId) {
       return data.keys().hasAll(['ownerId', 'type', 'category', 'amount', 'description', 'date', 'paymentMethod', 'createdAt'])
-        && data.keys().hasOnly(['ownerId', 'type', 'category', 'amount', 'description', 'date', 'paymentMethod', 'debitAccount', 'skipAllocation', 'targetAccount', 'customSavingsPct', 'customPersonalPct', 'customEmergencyPct', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'type', 'category', 'amount', 'description', 'date', 'paymentMethod', 'debitAccount', 'incomeFrequency', 'skipAllocation', 'targetAccount', 'customSavingsPct', 'customPersonalPct', 'customEmergencyPct', 'createdAt'])
         && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId)
         && data.type is string && data.type in ['income', 'expense']
         && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
@@ -89,6 +89,7 @@ service cloud.firestore {
         && isValidDateString(data.date)
         && data.paymentMethod is string && data.paymentMethod in ['Cash', 'Bank transfer', 'Card']
         && (!('debitAccount' in data) || (data.debitAccount is string && data.debitAccount in ['personal', 'savings', 'emergency']))
+        && (!('incomeFrequency' in data) || (data.incomeFrequency is string && data.incomeFrequency in ['monthly', 'one_time']))
         && (!('skipAllocation' in data) || data.skipAllocation is bool)
         && (!('targetAccount' in data) || (data.targetAccount is string && data.targetAccount in ['personal', 'savings', 'emergency']))
         && (!('customSavingsPct' in data) || isNumRange(data.customSavingsPct, 0, 100))
@@ -178,7 +179,7 @@ service cloud.firestore {
         allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(txId) && existing().ownerId == request.auth.uid;
         allow list: if isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
         allow create: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(txId) && isValidTransaction(incoming(), userId) && incoming().createdAt == request.time && hasParentUser(userId);
-        allow update: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(txId) && isValidTransaction(incoming(), userId) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().diff(existing()).affectedKeys().hasOnly(['type', 'category', 'amount', 'description', 'date', 'paymentMethod', 'debitAccount', 'skipAllocation', 'targetAccount', 'customSavingsPct', 'customPersonalPct', 'customEmergencyPct']);
+        allow update: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(txId) && isValidTransaction(incoming(), userId) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().diff(existing()).affectedKeys().hasOnly(['type', 'category', 'amount', 'description', 'date', 'paymentMethod', 'debitAccount', 'incomeFrequency', 'skipAllocation', 'targetAccount', 'customSavingsPct', 'customPersonalPct', 'customEmergencyPct']);
         allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(txId) && existing().ownerId == request.auth.uid;
       }
 

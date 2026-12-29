@@ -10,6 +10,7 @@ import { buildPurchaseReply } from "./shared/purchase.ts";
 import { computePauseDecisionBaseline, normalizeProbabilities } from "./shared/purchase.ts";
 import { APP_LANGUAGES, normalizeAppLanguage } from "./shared/languages.ts";
 import { createFirebaseVerifier, requireUser } from "./server/auth.ts";
+import { issueJudgeToken, verifyJudgeCredentials, verifyJudgeToken } from "./server/judgeAuth.ts";
 import { createBankProvider, createBankRouter } from "./server/bank.ts";
 import { generateWithGemini, getGeminiModel, isGeminiConfigured, extractReceiptWithGemini } from "./server/ai.ts";
 import {
@@ -255,8 +256,8 @@ function summarizeSnapshotForPrompt(s: FinancialSnapshotPayload): string {
 
   const pcts = s.budgetSplitPcts ?? { savingsPct: 30, personalPct: 50, emergencyPct: 20 };
   const splitRule = s.splitMonthlyIncome
-    ? `Monthly income auto-split is ON (${pcts.savingsPct}% Savings / ${pcts.personalPct}% Personal spending / ${pcts.emergencyPct}% Emergency funds)`
-    : `Monthly income auto-split is OFF (No split at startup; saved split rule in Budget Planner is ${pcts.savingsPct}% Savings / ${pcts.personalPct}% Personal / ${pcts.emergencyPct}% Emergency)`;
+    ? `Monthly income auto-split is ON (${pcts.savingsPct}% Total savings account / ${pcts.personalPct}% Personal spending / ${pcts.emergencyPct}% Emergency funds)`
+    : `Monthly income auto-split is OFF (No split at startup; saved split rule in Budget Planner is ${pcts.savingsPct}% Total savings account / ${pcts.personalPct}% Personal / ${pcts.emergencyPct}% Emergency)`;
 
   const topCats = s.topCategories.length
     ? s.topCategories.map((c) => `${c.category}: ${money(c.amount)}`).join(", ")
@@ -304,18 +305,18 @@ function summarizeSnapshotForPrompt(s: FinancialSnapshotPayload): string {
   return [
     `Currency: ${s.currency}`,
     `LIVE ACCOUNT BALANCES:`,
-    `- Savings balance: ${money(savingsBal)}`,
+    `- Total savings account balance: ${money(savingsBal)}`,
     `- Personal spending balance: ${money(personalBal)}`,
     `- Emergency fund balance: ${money(emergencyBal)}`,
     `- Combined cash across all 3 accounts: ${money(netAcrossAll3)}`,
     `MONTHLY CASHFLOW:`,
-    `- Planned fixed monthly income: ${money(s.plannedIncome)}`,
-    `- Monthly income (Total Income this month): ${money(s.monthlyIncome)}`,
+    `- Fixed recurring monthly income: ${money(s.plannedIncome)}`,
+    `- Monthly income (Fixed recurring): ${money(s.monthlyIncome)}`,
     `- Actual monthly expenses so far (incl. unbilled active subscriptions): ${money(s.monthlyExpenses)}`,
     `- Net monthly cashflow: ${money(s.monthlySavings)} (${s.monthlySavingsRate}% rate)`,
     `ALLOCATION & BUDGET:`,
     `- ${splitRule}`,
-    `- This month's allocated targets: Savings ${money(s.budget.savings)}, Personal spending ${money(s.budget.personal)}, Emergency funds ${money(s.budget.emergency)}`,
+    `- This month's allocated targets: Total savings account ${money(s.budget.savings)}, Personal spending ${money(s.budget.personal)}, Emergency funds ${money(s.budget.emergency)}`,
     `- Personal spending used this month: ${money(s.actualByBucket.personal)} (remaining ${money(s.budget.personal - s.actualByBucket.personal)})`,
     `- Daily spending allowance: ${money(s.dailyAllowance)} | Spent today: ${money(s.spentToday)} | Remaining today: ${money(s.remainingDailyAllowance)} | Days left in month: ${s.daysRemaining}`,
     `MULTI-MONTH TREND: ${historyLine}`,
@@ -616,7 +617,7 @@ function buildActionFromToolCall(
       const debitAccount = parseAcc(args.debitAccount);
       const accountSpecified = Boolean(args.accountSpecified);
       const acctLabel =
-        debitAccount === "savings" ? "Savings" : debitAccount === "emergency" ? "Emergency funds" : "Personal spending";
+        debitAccount === "savings" ? "Total savings account" : debitAccount === "emergency" ? "Emergency funds" : "Personal spending";
       return {
         id,
         kind: "add_transaction",
@@ -646,7 +647,7 @@ function buildActionFromToolCall(
         : hasExplicitSplit || rawTargetSpecified;
     const targetAccount = skipAllocation ? parseAcc(args.targetAccount) : undefined;
     const targetLabel =
-      targetAccount === "savings" ? "Savings" : targetAccount === "emergency" ? "Emergency funds" : "Personal spending";
+      targetAccount === "savings" ? "Total savings account" : targetAccount === "emergency" ? "Emergency funds" : "Personal spending";
     return {
       id,
       kind: "add_transaction",
@@ -702,12 +703,12 @@ function buildActionFromToolCall(
     if (description) parts.push(description);
     if (debitAccount) {
       parts.push(
-        `from ${debitAccount === "savings" ? "Savings" : debitAccount === "emergency" ? "Emergency funds" : "Personal spending"}`
+        `from ${debitAccount === "savings" ? "Total savings account" : debitAccount === "emergency" ? "Emergency funds" : "Personal spending"}`
       );
     }
     if (targetAccount) {
       parts.push(
-        `to ${targetAccount === "savings" ? "Savings" : targetAccount === "emergency" ? "Emergency funds" : "Personal spending"}`
+        `to ${targetAccount === "savings" ? "Total savings account" : targetAccount === "emergency" ? "Emergency funds" : "Personal spending"}`
       );
     }
     if (parts.length === 0 && !category && !paymentMethod && skipAllocation === undefined) {
@@ -937,8 +938,36 @@ async function createApp() {
     });
   });
 
-  // Every private API endpoint requires a verified Firebase ID token and per-user rate limit
-  app.use("/api", requireUser(createFirebaseVerifier(projectId)));
+  const judgeLoginLimiter = rateLimit({
+    windowMs: 15 * 60_000,
+    max: 15,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many sign-in attempts. Please wait a few minutes and try again." },
+  });
+
+  app.post("/api/auth/test-login", judgeLoginLimiter, (req, res) => {
+    const username = typeof req.body?.username === "string" ? req.body.username : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    if (!verifyJudgeCredentials(username, password)) {
+      res.status(401).json({ error: "Invalid username or password." });
+      return;
+    }
+    const session = issueJudgeToken();
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: {
+        uid: session.uid,
+        username: session.username,
+        displayName: "Judge Test Account",
+        email: "judge@pause.local",
+      },
+    });
+  });
+
+  // Every private API endpoint requires a verified Firebase ID token (or signed judge test token) and per-user rate limit
+  app.use("/api", requireUser(createFirebaseVerifier(projectId), verifyJudgeToken));
   app.use("/api", aiRateLimiter);
   app.use("/api/bank", createBankRouter(bankProvider));
 
@@ -1163,16 +1192,16 @@ async function createApp() {
     const systemPrompt = [
       "You are the PAUSE AI Financial Coach — a calm, sharp, supportive personal finance advisor tailored for India and Mauritius (students, young adults, professionals, and irregular earners).",
       buildLanguageSystemInstruction(language),
-      "PAUSE organizes money into 3 accounts: Savings balance, Personal spending balance, and Emergency fund balance. There is NO Essentials bucket.",
+      "PAUSE organizes money into 3 accounts: Total savings account, Personal spending balance, and Emergency fund balance. There is NO Essentials bucket.",
       "Ground EVERY number strictly in the user's real financial snapshot below.",
       "Do NOT invent any transactions, account balances, or goals that are not in the snapshot.",
       "CRITICAL TOOL EXECUTION RULE:",
       "- You CANNOT modify balances or show interactive buttons via plain text alone. Saying 'I logged this' or 'tap a button below' without calling a tool does NOTHING.",
       "- Whenever the user wants to log, add, record, or enter an expense or income (EVEN if all account balances are 0 or the account is brand new), you MUST invoke `propose_transaction`.",
       "TRANSACTION ACTIONS:",
-      "- When the user asks to log/add an expense (e.g., 'Log a 50 rupee lunch'), call `propose_transaction` with `txType: 'expense'`. If the user did NOT name an account, set `debitAccount: 'personal'` and `accountSpecified: false`. Tell them it was logged to **Personal spending** and ask which account they want it debited from (**Personal spending**, **Savings**, or **Emergency funds**).",
-      "- When the user asks to log/add an income (e.g., 'Log 5000 salary', 'Add 2000 freelance'), call `propose_transaction` with `txType: 'income'`. If they didn't choose Auto-split or a specific account, set `accountSpecified: false` and ask if they want to **Auto-split** or send 100% to **Personal spending**, **Savings**, or **Emergency funds** (they can tap a button below or reply).",
-      "- If the user replies to switch the account (e.g., 'Savings', 'use emergency funds', 'auto-split') OR asks to change/edit an existing transaction, find its exact `[id:...]` from RECENT TRANSACTIONS and call `update_transaction`. The app applies that update immediately with an Undo button.",
+      "- When the user asks to log/add an expense (e.g., 'Log a 50 rupee lunch'), call `propose_transaction` with `txType: 'expense'`. If the user did NOT name an account, set `debitAccount: 'personal'` and `accountSpecified: false`. Tell them it was logged to **Personal spending** and ask which account they want it debited from (**Personal spending**, **Total savings account**, or **Emergency funds**).",
+      "- When the user asks to log/add an income (e.g., 'Log 5000 salary', 'Add 2000 freelance'), call `propose_transaction` with `txType: 'income'`. If they didn't choose Auto-split or a specific account, set `accountSpecified: false` and ask if they want to **Auto-split** or send 100% to **Personal spending**, **Total savings account**, or **Emergency funds** (they can tap a button below or reply).",
+      "- If the user replies to switch the account (e.g., 'Total savings account', 'use emergency funds', 'auto-split') OR asks to change/edit an existing transaction, find its exact `[id:...]` from RECENT TRANSACTIONS and call `update_transaction`. The app applies that update immediately with an Undo button.",
       "- When the user asks to delete/remove a transaction, call `delete_transaction` with its exact `[id:...]` and tell them to click **Confirm** to delete it.",
       "- For `propose_waiting_item`, `propose_budget_split`, and `propose_goal_contribution`, tell the user to click **Confirm** on the card.",
       "- Never claim you modified bank accounts outside PAUSE.",
